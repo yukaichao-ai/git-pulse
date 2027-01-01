@@ -36,7 +36,9 @@ assert.match(document, /Git Pulse/i);
 for (const [path, mime] of [
   ['/app.js', /javascript/], ['/core.js', /javascript/],
   ['/api.js', /javascript/], ['/motion.js', /javascript/],
-  ['/style.css', /text\/css/], ['/favicon.svg', /image\/svg\+xml/],
+  ['/lexical.js', /javascript/], ['/flow.js', /javascript/],
+  ['/config.js', /javascript/], ['/profiles.js', /javascript/], ['/connections.js', /javascript/],
+  ['/style.css', /text\/css/], ['/flow.css', /text\/css/], ['/connections.css', /text\/css/], ['/favicon.svg', /image\/svg\+xml/],
 ]) {
   const response = await request(path);
   assert.equal(response.status, 200, path);
@@ -44,7 +46,7 @@ for (const [path, mime] of [
   assert.ok((await response.text()).trim().length > 0, path);
 }
 
-for (const path of ['/missing-route', '/.env', '/test.js', '/package.json', '/README.md']) {
+for (const path of ['/missing-route', '/.env', '/test.js', '/lexical.test.js', '/flow.test.js', '/config.test.js', '/profiles.test.js', '/ui-smoke.mjs', '/package.json', '/README.md']) {
   const response = await request(path);
   assert.equal(response.status, 404, `${path} must not be exposed`);
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff', path);
@@ -54,4 +56,4 @@ assert.equal(head.status, 200);
 assert.equal(await head.text(), '');
 const post = await request('/', {method: 'POST', body: 'synthetic-test'});
 assert.equal(post.status, 405);
-console.log('Container smoke tests passed: health, six assets, CSP, hidden files, methods.');
+console.log('Container smoke tests passed: health, thirteen assets, CSP, hidden files, methods.');

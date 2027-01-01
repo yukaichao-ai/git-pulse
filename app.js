@@ -1,11 +1,15 @@
-import { GROUPS, groupOf, validRepo, normalize, ancestry, topo, layout, encryptVault, decryptVault } from './core.js';
+import { validRepo, normalize, ancestry, topo, layout } from './core.js';
 import { createGitHubClient, listBranches, retryDelay, abortError } from './api.js';
+import { clusterBranches } from './lexical.js';
+import { createFlowView } from './flow.js';
+import { createConnectionsUI } from './connections.js';
 
 const $ = id => document.getElementById(id);
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const VAULT = 'git-pulse-vault-v1';
-let authEpoch = 0;
-let authBusy = false;
+let connectionsUI = null;
+let viewMode = '3d';
+let preferredRepo = '';
+let clusteringPreferences = { maxGroups: 10, stopWords: [] };
 
 function freshState() {
   return {
@@ -14,9 +18,30 @@ function freshState() {
     quota: 'API —', busy: false, demo: false, paused: false, controller: null, timer: null, demoTimer: null,
     initial: false, hydrated: false, failed: new Set(), failedAt: new Map(), expanded: new Set(['main']), arrivals: new Set(),
     failureCount: 0, nextAllowedAt: 0, minPoll: 0, authConnecting: false, historyTrimmed: false, graphSignature: '', graphHint: '',
+    clusters: null, clusterKey: '',
   };
 }
 const state = { ...freshState(), session: 0 };
+const flowView = createFlowView($('flowViewport'), { onSelect: sha => {
+  if (!state.nodes.has(sha)) return;
+  state.selected = sha;
+  renderDetail();
+} });
+
+function updateClusters() {
+  const key = JSON.stringify([state.repo, state.main, [...state.refs], state.nodes.size, clusteringPreferences]);
+  if (state.clusterKey === key && state.clusters) return;
+  state.clusters = clusterBranches({ refs: state.refs, nodes: state.nodes, main: state.main, previous: state.clusters, ...clusteringPreferences });
+  state.clusterKey = key;
+  if (state.filter !== 'all' && !state.clusters.groups.some(group => group.id === state.filter)) state.filter = 'all';
+}
+function branchGroup(name) {
+  const id = state.clusters?.byBranch.get(name) || (name === state.main ? 'main' : 'other');
+  return state.clusters?.groups.find(group => group.id === id) || { id, label: id === 'main' ? '主线' : '待归类', color: '#94a3b8' };
+}
+function selectedHeads() {
+  return [...state.refs].filter(([name]) => state.branch ? name === state.branch : state.filter === 'all' || branchGroup(name).id === state.filter).map(([, sha]) => sha);
+}
 
 function html(tag, className, text) {
   const element = document.createElement(tag);
@@ -47,45 +72,18 @@ function age(date) {
 function assertSession(id) {
   if (id !== state.session || state.controller?.signal.aborted) throw abortError();
 }
-function getVault() {
-  try { return localStorage.getItem(VAULT); } catch { return null; }
-}
-function vaultUI() {
-  const exists = Boolean(getVault());
-  $('savedNote').hidden = !exists;
-  $('unlock').hidden = !exists;
-  $('forget').disabled = !exists || authBusy;
-}
 function clearAuthFields() {
   $('token').value = '';
   $('password').value = '';
 }
-function authControls(busy) {
-  authBusy = busy;
-  for (const button of $('authDialog').querySelectorAll('button')) {
-    if (button.id !== 'closeAuth') button.disabled = busy;
-  }
-  vaultUI();
-}
-function openAuth() {
-  $('authError').textContent = '';
-  $('repo').value = state.repo || '';
-  clearAuthFields();
-  vaultUI();
-  if (!$('authDialog').open) $('authDialog').showModal();
-  (getVault() ? $('password') : $('repo')).focus();
-}
-
 function reset({ invalidateAuth = true, clearCredentials = true } = {}) {
+  flowView.reset();
   state.controller?.abort();
   clearTimeout(state.timer);
   clearTimeout(state.demoTimer);
   const session = state.session + 1;
   Object.assign(state, freshState(), { session });
-  if (invalidateAuth) {
-    authEpoch++;
-    authControls(false);
-  }
+  if (invalidateAuth) connectionsUI?.lock();
   if (clearCredentials) clearAuthFields();
   $('branchSearch').value = '';
   $('repoTitle').textContent = '让每一条分支，都清晰可见';
@@ -134,7 +132,7 @@ function compareRefs(refs) {
   for (const sha of state.failed) if (!activeHeads.has(sha)) { state.failed.delete(sha); state.failedAt.delete(sha); }
   if (state.branch && !refs.has(state.branch)) state.branch = '';
 }
-async function fetchHistory(sha, id, depth = 35) {
+async function fetchHistory(sha, id, depth = 35, receivedHeads = null) {
   if (!/^[a-f0-9]{40,64}$/i.test(sha)) throw new Error('无法识别的提交 SHA');
   const response = await state.client.request(`/commits?sha=${encodeURIComponent(sha)}&per_page=${depth}`);
   assertSession(id);
@@ -142,7 +140,9 @@ async function fetchHistory(sha, id, depth = 35) {
   for (const commit of response.data) {
     if (!/^[a-f0-9]{40,64}$/i.test(commit.sha || '')) continue;
     const node = normalize(commit);
-    if (state.hydrated && !state.nodes.has(node.sha)) state.arrivals.add(node.sha);
+    // Only newly observed ref heads trigger live animation; historical backfill
+    // and opening an older window must not look like new development.
+    if (receivedHeads?.has(node.sha) && !state.nodes.has(node.sha)) state.arrivals.add(node.sha);
     state.nodes.set(node.sha, node);
   }
   state.failed.delete(sha);
@@ -157,8 +157,8 @@ function trimHistory() {
   state.historyTrimmed = true;
 }
 
-async function sync(id = state.session, manual = false) {
-  if (!state.client || state.busy || id !== state.session || (state.paused && !manual)) return;
+async function sync(id = state.session, manual = false, preloadedRefs = null) {
+  if (!state.client || state.authConnecting || state.busy || id !== state.session || (state.paused && !manual)) return;
   if (Date.now() < state.nextAllowedAt) {
     status('等待 GitHub 配额恢复', 'warn');
     schedule(state.nextAllowedAt - Date.now());
@@ -170,22 +170,26 @@ async function sync(id = state.session, manual = false) {
   renderControls();
   let delay = pollInterval();
   try {
-    const refs = await listBranches(state.client, state.pages);
+    const refs = preloadedRefs || await listBranches(state.client, state.pages);
     assertSession(id);
+    const previousRefs = new Map(state.refs);
     compareRefs(refs);
+    const receivedHeads = new Set(state.hydrated ? [...refs].filter(([name, sha]) => previousRefs.get(name) !== sha && !state.nodes.has(sha)).map(([, sha]) => sha) : []);
     const entries = [...refs].sort(([a], [b]) => a === state.main ? -1 : b === state.main ? 1 : b.localeCompare(a, undefined, { numeric: true }));
     const pending = [...new Set(entries.map(([, sha]) => sha))].filter(sha => (!state.nodes.has(sha) || state.failed.has(sha)) && Date.now() >= (state.failedAt.get(sha) || 0));
     // Sequential reads avoid secondary limits and keep cancellation immediate.
     let completed = 0;
     for (const sha of pending) {
       assertSession(id);
-      try { await fetchHistory(sha, id, refs.get(state.main) === sha ? 100 : 35); }
+      // A preceding history response may already contain this branch head.
+      if (state.nodes.has(sha) && !state.failed.has(sha)) { completed++; continue; }
+      try { await fetchHistory(sha, id, refs.get(state.main) === sha ? 100 : 35, receivedHeads); }
       catch (error) {
         if (error.name === 'AbortError' || ![404, 409].includes(error.http)) throw error;
         state.failed.add(sha);
         state.failedAt.set(sha, Date.now() + 300000);
       }
-      if (++completed % 5 === 0) {
+      if (++completed === 1 || completed % 5 === 0) {
         status(`读取历史 ${completed} / ${pending.length}`, 'syncing');
         render();
       }
@@ -219,14 +223,11 @@ async function sync(id = state.session, manual = false) {
   }
 }
 
-async function connect(repo, token, save, password, authId) {
+async function connect(repo, token = '') {
   const safeRepo = validRepo(repo);
   if (!safeRepo) throw new Error('仓库应为 owner/repository');
   token = token.trim();
   if (token.length > 8192) throw new Error('Token 长度异常');
-  save = Boolean(save && token);
-  if (save && password.length < 12) throw new Error('解锁口令至少 12 个字符');
-  if (authId !== authEpoch) throw abortError();
   // Keep the form available for a failed connection retry. Never restore a
   // captured credential later: closing or locking must clear it permanently.
   reset({ invalidateAuth: false, clearCredentials: false });
@@ -242,54 +243,33 @@ async function connect(repo, token, save, password, authId) {
   status('正在验证连接', 'syncing');
   renderControls();
   try {
-    const encrypted = save ? await encryptVault({ repo: state.repo, token }, password) : null;
-    assertSession(id);
-    if (authId !== authEpoch) throw abortError();
     const response = await state.client.request();
     assertSession(id);
     state.main = response.data.default_branch || 'main';
     // Confirm Contents permission before persisting credentials.
     const refs = await listBranches(state.client, state.pages);
     assertSession(id);
-    if (authId !== authEpoch) throw abortError();
-    if (save) {
-      try { localStorage.setItem(VAULT, encrypted); }
-      catch { throw new Error('浏览器无法保存凭据，请取消勾选“加密保存”后重试'); }
-    }
     state.refs = refs;
     state.initial = true;
     state.authConnecting = false;
     $('repoTitle').textContent = response.data.full_name || state.repo;
     $('subtitle').textContent = `${response.data.private ? '私有仓库' : '公开仓库'} · ${token ? '浏览器独立认证' : '匿名只读连接'} · 数据直连 GitHub`;
-    $('authDialog').close();
-    clearAuthFields();
     render();
-    await sync(id);
+    preferredRepo = state.repo;
+    void sync(id, false, refs);
+    return { repo: state.repo };
   } catch (error) {
     if (id === state.session) reset({ invalidateAuth: false, clearCredentials: false });
     throw error;
   }
 }
 
-async function authAction(action) {
-  if (authBusy) return;
-  const id = ++authEpoch;
-  authControls(true);
-  $('authError').textContent = '';
-  try { await action(id); }
-  catch (error) {
-    if (id === authEpoch && error.name !== 'AbortError') $('authError').textContent = error.name === 'OperationError' ? '解锁失败：口令错误或凭据已损坏' : error.message;
-  } finally {
-    if (id === authEpoch) authControls(false);
-  }
-}
-
 function renderControls() {
   const active = connected();
-  $('refresh').disabled = !state.client || state.busy || Date.now() < state.nextAllowedAt;
-  $('lock').disabled = !active;
+  $('refresh').disabled = !state.client || state.authConnecting || state.busy || Date.now() < state.nextAllowedAt;
+  $('lock').disabled = false;
   $('all').disabled = !active;
-  $('more').disabled = !active || state.busy || Date.now() < state.nextAllowedAt;
+  $('more').disabled = !active || state.authConnecting || state.busy || Date.now() < state.nextAllowedAt;
   $('settings').textContent = active ? '连接设置' : '连接仓库';
   $('quota').textContent = state.quota;
   if ($('pause')) {
@@ -305,18 +285,18 @@ function renderControls() {
 
 function renderGroups() {
   const query = $('branchSearch').value.trim().toLowerCase();
-  const groups = new Map(Object.keys(GROUPS).map(key => [key, []]));
-  for (const [name, sha] of state.refs) if (name.toLowerCase().includes(query)) groups.get(groupOf(name, state.main)).push({ name, sha });
+  const groups = (state.clusters?.groups || []).map(group => ({ ...group, branches: group.branches.filter(branch => branch.name.toLowerCase().includes(query)) }));
+  $('groupMethod').textContent = state.refs.size ? `词语聚类 · ${groups.filter(group => group.branches.length && group.id !== 'main').length} 组` : '按仓库词语自动归组';
   const fragment = document.createDocumentFragment();
   let count = 0;
-  for (const [key, branches] of groups) {
+  for (const { id: key, label: name, color, keywords = [], branches } of groups) {
     if (!branches.length) continue;
     count += branches.length;
     branches.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true }));
     const block = html('div', 'group');
     block.dataset.group = key;
-    const [name, color] = GROUPS[key];
     const button = html('button', 'gtitle' + (state.filter === key && !state.branch ? ' active' : ''));
+    button.title = keywords.length ? `代表词：${keywords.join(' · ')}` : name;
     const dot = html('i', 'dot');
     dot.style.setProperty('--dot', color);
     button.setAttribute('aria-expanded', String(state.expanded.has(key) || Boolean(query)));
@@ -361,21 +341,44 @@ function renderStats() {
   });
   if (state.demo) $('updated').textContent = state.paused ? '模拟演示已暂停' : '模拟演示 · 每 6 秒更新';
   else if (state.updated) $('updated').textContent = `最后同步 ${state.updated.toLocaleTimeString('zh-CN', { hour12: false })}`;
+  else if (state.client) $('updated').textContent = state.authConnecting ? '验证连接中' : '首次读取历史';
 }
 
 function currentOrder() {
-  const heads = [...state.refs].filter(([name]) => state.branch ? name === state.branch : state.filter === 'all' || groupOf(name, state.main) === state.filter).map(([, sha]) => sha);
-  return topo(state.nodes, ancestry(heads, state.nodes));
+  return topo(state.nodes, ancestry(selectedHeads(), state.nodes));
 }
 
 function renderGraph() {
   const active = connected();
+  const spatial = active && viewMode !== 'history';
+  $('flowViewport').hidden = !spatial;
+  $('graphViewport').hidden = spatial;
+  document.body.dataset.view = viewMode;
+  for (const [id, mode] of [['view3d', '3d'], ['view2d', '2d'], ['viewHistory', 'history']]) $(id).setAttribute('aria-pressed', String(viewMode === mode));
+  $('graphTitle').textContent = viewMode === 'history' ? '提交明细' : viewMode === '2d' ? '平面汇合' : '立体汇合';
   $('empty').hidden = active;
   $('graph').hidden = !active;
   if (!active) {
     $('graph').replaceChildren();
     $('graphCount').textContent = '0';
     $('graphHint').textContent = '等待连接 · 提交由新到旧排列';
+    return;
+  }
+  if (spatial) {
+    $('graph').hidden = true;
+    $('graph').replaceChildren();
+    state.graphSignature = '';
+    if (!state.selected || !state.nodes.has(state.selected)) state.selected = state.branch ? state.refs.get(state.branch) : state.filter === 'all' ? state.refs.get(state.main) : selectedHeads()[0];
+    flowView.update({
+      nodes: state.nodes, refs: state.refs, main: state.main,
+      groups: state.clusters?.groups || [], byBranch: state.clusters?.byBranch || new Map(),
+      selected: state.selected, arrivals: state.arrivals, isInitial: !state.hydrated,
+      filterHeads: state.filter === 'all' && !state.branch ? undefined : selectedHeads(),
+      busy: state.busy, demo: state.demo, mode: viewMode,
+    });
+    $('graphCount').textContent = `${fmt(state.nodes.size)} 提交`;
+    const scope = state.branch || (state.filter === 'all' ? '全部词语分组' : state.clusters?.groups.find(group => group.id === state.filter)?.label || '当前分组');
+    $('graphHint').textContent = `${scope} · ${state.demo ? '合成事件演示' : !state.hydrated ? '首次加载历史' : '新观察到的分支更新触发动画'}`;
     return;
   }
   const viewport = $('graphViewport');
@@ -387,7 +390,7 @@ function renderGraph() {
   const full = currentOrder();
   const order = full.slice(0, state.limit);
   if (!state.selected || !state.nodes.has(state.selected)) state.selected = order[0] || '';
-  const signature = JSON.stringify([state.filter, state.branch, state.limit, state.selected, full.length, order, [...state.refs]]);
+  const signature = JSON.stringify([state.filter, state.branch, state.limit, state.selected, full.length, order, [...state.refs], state.clusters?.signature]);
   if (order.length && signature === state.graphSignature && $('graph').firstElementChild) {
     for (const row of previousRows) {
       const time = row.querySelector('.rowtime');
@@ -402,7 +405,7 @@ function renderGraph() {
   for (const [name, sha] of state.refs) {
     if (!labels.has(sha)) labels.set(sha, []);
     labels.get(sha).push(name);
-    if (!colors.has(sha) || name === state.main) colors.set(sha, GROUPS[groupOf(name, state.main)][1]);
+    if (!colors.has(sha) || name === state.main) colors.set(sha, branchGroup(name).color);
   }
   const graph = layout(state.nodes, order, colors);
   const width = Math.max(90, graph.lanes * 22 + 40);
@@ -438,7 +441,7 @@ function renderGraph() {
     canvas.append(nodeGroup);
     const row = html('button', 'commitrow' + (state.selected === sha ? ' selected' : '') + (state.arrivals.has(sha) ? ' is-new' : ''));
     row.dataset.sha = sha;
-    row.dataset.group = labels.has(sha) ? groupOf(labels.get(sha)[0], state.main) : 'other';
+    row.dataset.group = labels.has(sha) ? branchGroup(labels.get(sha)[0]).id : 'other';
     row.title = node.message.split('\n')[0];
     row.setAttribute('aria-pressed', String(state.selected === sha));
     const gap = html('span', 'graphspace');
@@ -473,7 +476,7 @@ function renderGraph() {
   viewport.scrollLeft = scrollLeft;
   $('graphCount').textContent = `${fmt(order.length)} / ${fmt(full.length)}`;
   const missing = graph.edges.filter(edge => edge.missing).length;
-  const scope = state.branch || (state.filter === 'all' ? '全部方向' : GROUPS[state.filter][0]);
+  const scope = state.branch || (state.filter === 'all' ? '全部方向' : state.clusters?.groups.find(group => group.id === state.filter)?.label || '当前分组');
   state.graphHint = `${scope} · ${missing} 条未展开边界${state.historyTrimmed ? ' · 较早缓存已裁剪' : ''}`;
   $('graphHint').textContent = state.graphHint;
 }
@@ -509,12 +512,13 @@ function renderEvents() {
   host.replaceChildren(...state.events.map((event, index) => {
     const row = html('div', 'evt' + (index === 0 && state.arrivals.has(event.sha) ? ' is-new' : ''));
     row.dataset.sha = event.sha;
-    row.dataset.group = groupOf(event.branch, state.main);
+    row.dataset.group = branchGroup(event.branch).id;
     row.append(html('b', '', event.type), html('span', 'event-branch', event.branch), html('small', '', `${event.sha.slice(0, 7)} · ${age(event.at)}`));
     return row;
   }));
 }
 function render() {
+  updateClusters();
   renderControls();
   renderStats();
   renderGroups();
@@ -632,7 +636,8 @@ function demo() {
     const minutes = 88 - round * 14;
     const heads = demoGroups.map((group, index) => {
       const titles = ['相机接口布线检查点', '显示链路逃线与偏置', '以太网接口长度约束', '电源去耦布局与回流'];
-      const sha = demoNode(`${group.toUpperCase()} · ${titles[index]}`, [main], minutes - index, `模拟 · ${group.toUpperCase()} 工作流`);
+      let sha = main;
+      for (let step = 1; step <= 3; step++) sha = demoNode(`${group.toUpperCase()} · ${titles[index]} · ${step}/3`, [sha], minutes - index - step * .3, `模拟 · ${group.toUpperCase()} 工作流`);
       state.refs.set(`demo/r${round}-${group}`, sha);
       return sha;
     });
@@ -644,7 +649,7 @@ function demo() {
   state.refs.set('demo/storage', memory);
   state.selected = main;
   state.quota = 'API — · 模拟数据';
-  state.expanded = new Set(['main', 'memory']);
+  state.expanded = new Set(['main']);
   state.events = [
     { type: '模拟分支', branch: 'demo/storage', sha: memory, at: new Date(Date.now() - 180000).toISOString() },
     { type: '模拟合并', branch: 'main', sha: main, at: state.nodes.get(main).date },
@@ -655,32 +660,35 @@ function demo() {
   scheduleDemo();
 }
 
-$('settings').onclick = openAuth;
-$('emptyConnect').onclick = openAuth;
-$('closeAuth').onclick = () => $('authDialog').close();
-$('authDialog').addEventListener('close', () => {
-  authEpoch++;
-  authControls(false);
-  clearAuthFields();
-  if (state.authConnecting) reset();
+function currentSettings() {
+  const { mode, ...flow } = flowView.getSettings();
+  return { view: viewMode, interval: Number($('interval').value), clustering: { ...clusteringPreferences, stopWords: [...clusteringPreferences.stopWords] }, flow };
+}
+function applySettings(settings) {
+  viewMode = settings.view;
+  $('interval').value = String(settings.interval);
+  clusteringPreferences = { maxGroups: settings.clustering.maxGroups, stopWords: [...settings.clustering.stopWords] };
+  flowView.setView({ ...settings.flow, mode: viewMode === 'history' ? '3d' : viewMode });
+  state.clusterKey = '';
+  state.graphSignature = '';
+  render();
+  if (state.client && !state.busy) schedule();
+}
+connectionsUI = createConnectionsUI({
+  host: $('savedConnections'),
+  onConnect: ({ repo, token }) => connect(repo, token),
+  onDisconnect: () => reset({ invalidateAuth: false, clearCredentials: false }),
+  getConnection: () => ({ repo: state.repo || preferredRepo, token: state.token, connected: Boolean(state.client) }),
+  getSettings: currentSettings,
+  applySettings,
 });
-$('authForm').onsubmit = event => {
-  event.preventDefault();
-  const values = [$('repo').value, $('token').value, $('remember').checked, $('password').value];
-  authAction(id => connect(...values, id));
-};
-$('unlock').onclick = () => authAction(async id => {
-  const data = await decryptVault(getVault(), $('password').value);
-  if (id !== authEpoch) throw abortError();
-  await connect(data.repo, data.token, false, '', id);
-});
-$('forget').onclick = () => {
-  reset();
-  try {
-    localStorage.removeItem(VAULT);
-    $('authError').textContent = '当前浏览器中的加密凭据已删除。';
-  } catch { $('authError').textContent = '浏览器拒绝删除存储，请在网站设置中清除此站点数据。'; }
-  vaultUI();
+$('settings').onclick = () => connectionsUI.open();
+$('emptyConnect').onclick = () => connectionsUI.open();
+$('shareSettings').onclick = () => connectionsUI.openShare();
+for (const [id, mode] of [['view3d', '3d'], ['view2d', '2d'], ['viewHistory', 'history']]) $(id).onclick = () => {
+  viewMode = mode;
+  state.graphSignature = '';
+  render();
 };
 $('lock').onclick = () => reset();
 $('refresh').onclick = () => sync(state.session, true);
@@ -700,6 +708,8 @@ document.addEventListener('visibilitychange', () => {
   else schedule();
 });
 window.addEventListener('pagehide', () => {
+  connectionsUI.lock();
+  flowView.reset();
   state.controller?.abort();
   clearTimeout(state.timer);
   clearTimeout(state.demoTimer);

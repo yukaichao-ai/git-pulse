@@ -1,6 +1,6 @@
 {
   "name": "git-pulse",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Animated, read-only GitHub branch monitor with a browser-local credential vault",
   "private": true,
   "type": "module",
@@ -8,8 +8,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "check": "node --check app.js && node --check core.js && node --check api.js && node --check motion.js && node --check scripts/smoke.mjs && node --check ui-smoke.mjs",
-    "test": "node --test test.js",
+    "check": "node --check app.js && node --check core.js && node --check api.js && node --check motion.js && node --check lexical.js && node --check flow.js && node --check config.js && node --check profiles.js && node --check connections.js && node --check scripts/smoke.mjs && node --check ui-smoke.mjs",
+    "test": "node --test test.js lexical.test.js flow.test.js config.test.js profiles.test.js",
     "test:container": "node scripts/smoke.mjs",
     "test:ui": "node ui-smoke.mjs"
   }

@@ -4,12 +4,12 @@ FROM ${NGINX_IMAGE}
 
 LABEL org.opencontainers.image.title="Git Pulse" \
       org.opencontainers.image.description="Animated, browser-authenticated GitHub branch monitor" \
-      org.opencontainers.image.version="0.2.0" \
+      org.opencontainers.image.version="0.3.0" \
       org.opencontainers.image.source="https://github.com/yukaichao-ai/git-pulse"
 
 # The context is an allowlist: no tests, credentials or project snapshots.
 COPY --chown=101:101 nginx.conf /etc/nginx/nginx.conf
-COPY --chown=101:101 index.html style.css app.js core.js api.js motion.js favicon.svg /srv/git-pulse/
+COPY --chown=101:101 index.html style.css flow.css connections.css app.js core.js api.js lexical.js flow.js config.js profiles.js connections.js motion.js favicon.svg /srv/git-pulse/
 
 USER 101:101
 EXPOSE 8080

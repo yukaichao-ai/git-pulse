@@ -10,4 +10,11 @@
 !core.js
 !api.js
 !motion.js
+!lexical.js
+!flow.js
+!flow.css
+!config.js
+!profiles.js
+!connections.js
+!connections.css
 !favicon.svg

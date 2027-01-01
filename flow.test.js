@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { prepareFlowGraph, layoutFlowGraph, traceFlowAncestors } from './flow.js';
+import { prepareFlowGraph, layoutFlowGraph, traceFlowAncestors, estimateInactivity } from './flow.js';
 
 const node = (parents, minute = 0) => ({ parents, date: new Date(1800000000000 + minute * 60000).toISOString(), message: 'Synthetic commit' });
 const map = entries => new Map(Object.entries(entries));
@@ -233,6 +233,196 @@ test('incomplete older main history never hides an unproven branch and keeps kno
 
 const attentionNow = Date.UTC(2027, 0, 1, 12);
 const attentionNode = (parents, daysAgo = 0) => ({ parents, date: new Date(attentionNow - daysAgo * 86400000).toISOString(), message: 'Synthetic attention commit' });
+
+function cadenceFixture(directions = []) {
+  const nodes = map({ root: attentionNode([], 90) }), refs = map({ main: 'root' });
+  for (const [name, intervalMinutes, count = 8] of directions) {
+    let parent = 'root';
+    for (let index = 0; index < count; index++) {
+      const sha = `${name}-${index}`;
+      nodes.set(sha, { parents: [parent], date: new Date(attentionNow - (count - 1 - index) * intervalMinutes * 60000).toISOString() });
+      parent = sha;
+    }
+    refs.set(name, parent);
+  }
+  return { nodes, refs, now: attentionNow };
+}
+
+test('automatic inactivity follows independent minute-level work and stays within its bounds', () => {
+  const fixture = cadenceFixture([['one', 1], ['two', 2]]);
+  const policy = estimateInactivity(fixture);
+  assert.equal(policy.minutes, 12);
+  assert.equal(policy.method, 'cadence');
+  assert.equal(policy.streamCount, 2);
+  assert.equal(policy.sampleCount, 14);
+  assert.equal(estimateInactivity(cadenceFixture([['one', 1 / 60], ['two', 1 / 60]])).minutes, 5);
+  assert.equal(estimateInactivity(cadenceFixture([['one', 6 * 1440, 5], ['two', 6 * 1440, 5]])).minutes, 43200);
+});
+
+test('a flooding branch, head aliases, nested tips and integrated refs cannot outvote a slower direction', () => {
+  const fixture = cadenceFixture([['flood', 1 / 60, 1000], ['normal', 120, 7]]);
+  for (let index = 0; index < 100; index++) fixture.refs.set(`alias-${index}`, fixture.refs.get('flood'));
+  fixture.refs.set('nested-tip', 'flood-998');
+  fixture.refs.set('distant-snapshot', 'flood-100');
+  fixture.refs.set('integrated-alias', 'root');
+  const policy = estimateInactivity(fixture);
+  assert.equal(policy.streamCount, 2);
+  assert.equal(policy.minutes, 720);
+  assert.equal(policy.sampleCount, 63 + 6, 'one direction has a bounded sample regardless of its volume');
+  fixture.refs.delete('normal');
+  const single = estimateInactivity(fixture);
+  assert.equal(single.streamCount, 1);
+  assert.equal(single.minutes, 360, 'a distant ancestor ref must not turn one flooding direction into two');
+});
+
+test('same-second batches, merge commits and shared ancestors do not manufacture cadence evidence', () => {
+  const fixture = cadenceFixture([['one', 2], ['two', 2]]);
+  for (const direction of ['one', 'two']) {
+    let parent = fixture.refs.get(direction);
+    for (let index = 0; index < 40; index++) {
+      const sha = `${direction}-batch-${index}`;
+      fixture.nodes.set(sha, { parents: [parent], date: new Date(attentionNow - index % 2 * 100).toISOString() });
+      parent = sha;
+    }
+    fixture.nodes.set(`${direction}-merge`, { parents: [parent, 'root'], date: new Date(attentionNow).toISOString() });
+    fixture.refs.set(direction, `${direction}-merge`);
+  }
+  const policy = estimateInactivity(fixture);
+  assert.equal(policy.minutes, 12);
+  assert.equal(policy.streamCount, 2);
+  const shared = cadenceFixture([['shared', 1, 12]]);
+  const head = shared.refs.get('shared'); shared.refs.delete('shared');
+  for (const name of ['fork-a', 'fork-b']) {
+    shared.nodes.set(name, { parents: [head], date: new Date(attentionNow).toISOString() }); shared.refs.set(name, name);
+  }
+  assert.equal(estimateInactivity(shared).streamCount, 0, 'shared ancestry is not two independent samples');
+  assert.equal(estimateInactivity(shared).minutes, 360);
+});
+
+test('a common stem beyond a busy sampling window cannot overwhelm a slower branch cadence', () => {
+  const fixture = cadenceFixture([['stem', 1 / 60, 400]]);
+  const base = fixture.refs.get('stem'); fixture.refs.delete('stem');
+  for (const [sha, item] of fixture.nodes) if (sha.startsWith('stem-')) item.date = new Date(Date.parse(item.date) - 2 * 60 * 60000).toISOString();
+  for (const [name, count, spacing] of [['fast', 1000, 1 / 60], ['slow', 4, 30]]) {
+    let parent = base;
+    for (let index = 0; index < count; index++) {
+      const sha = `${name}-${index}`;
+      fixture.nodes.set(sha, { parents: [parent], date: new Date(attentionNow - (count - index) * spacing * 60000).toISOString() });
+      parent = sha;
+    }
+    fixture.refs.set(name, parent);
+  }
+  const policy = estimateInactivity(fixture);
+  assert.equal(policy.streamCount, 2);
+  assert.equal(policy.minutes, 180);
+});
+
+test('invalid and future dates stay out of estimates and cannot silently enter an unchanged sample', () => {
+  const fixture = cadenceFixture([['one', 2], ['two', 2]]);
+  fixture.nodes.set('invalid', { parents: [fixture.refs.get('one')], date: 'not-a-date' }); fixture.refs.set('one', 'invalid');
+  fixture.nodes.set('future', { parents: [fixture.refs.get('two')], date: new Date(attentionNow + 86400000).toISOString() }); fixture.refs.set('two', 'future');
+  const policy = estimateInactivity(fixture);
+  assert.equal(policy.minutes, 12);
+  assert.equal(policy.sampleCount, 14);
+  const later = estimateInactivity({ ...fixture, now: attentionNow + 45 * 86400000, previous: policy });
+  assert.equal(later, policy, 'unchanged data must reuse its anchored sample, even after a future timestamp passes');
+  const graph = prepareFlowGraph({ ...fixture, focusActive: true, inactivityMode: 'auto', inactivityPolicy: policy });
+  assert.equal(graph.deferredCount, 0);
+  assert.ok(graph.branchAttention.every(item => item.status === 'unknown'));
+});
+
+test('sparse data and only one busy direction retain a conservative fallback', () => {
+  for (const count of [0, 1, 2, 3]) {
+    const policy = estimateInactivity(cadenceFixture(count ? [['short', 1, count]] : []));
+    assert.equal(policy.method, 'sparse'); assert.equal(policy.minutes, 360);
+  }
+  const busy = estimateInactivity(cadenceFixture([['only-busy-direction', 1, 100]]));
+  assert.equal(busy.streamCount, 1); assert.equal(busy.minutes, 360);
+  const slow = estimateInactivity(cadenceFixture([['slow', 360, 8]]));
+  assert.equal(slow.minutes, 2160, 'sparse data must not shorten a slower observed rhythm');
+});
+
+test('short-lived multi-agent branches retain minute cadence after they merge', () => {
+  const nodes = map({ root: attentionNode([], 1) });
+  let main = 'root';
+  for (let round = 0; round < 6; round++) {
+    let head = main;
+    for (let index = 0; index < 1 + round % 3; index++) {
+      const sha = `work-${round}-${index}`;
+      nodes.set(sha, { parents: [head], date: new Date(attentionNow - (20 - round * 3 - index) * 60000).toISOString() });
+      head = sha;
+    }
+    const merge = `merge-${round}`;
+    nodes.set(merge, { parents: [main, head], date: new Date(attentionNow - (17 - round * 3) * 60000).toISOString() });
+    main = merge;
+  }
+  const refs = map({ main }), policy = estimateInactivity({ nodes, refs, now: attentionNow });
+  assert.equal(policy.method, 'cadence');
+  assert.ok(policy.minutes < 60, 'one-to-three-commit development branches must not stay at the sparse fallback after merging');
+  assert.equal(policy.streamCount, 4);
+  assert.equal(policy.minutes, 6);
+  assert.equal(prepareFlowGraph({ nodes, refs, inactivityMode: 'auto', now: attentionNow }).archived.length, 0);
+});
+
+test('independent one-commit merged paths establish cadence without counting repeated merges of one branch', () => {
+  const nodes = map({ root: attentionNode([], 1) });
+  let main = 'root';
+  for (let index = 0; index < 6; index++) {
+    const head = `short-${index}`, merge = `merge-${index}`;
+    nodes.set(head, { parents: [main], date: new Date(attentionNow - (12 - index * 2) * 60000).toISOString() });
+    nodes.set(merge, { parents: [main, head], date: new Date(attentionNow).toISOString() });
+    main = merge;
+  }
+  const policy = estimateInactivity({ nodes, refs: map({ main }), now: attentionNow });
+  assert.equal(policy.method, 'cadence'); assert.equal(policy.minutes, 12);
+  assert.equal(policy.shortDirectionCount, 6);
+  nodes.set('older-main', attentionNode(['root'], 6));
+  nodes.set('previous-main', attentionNode(['older-main'], 2));
+  nodes.get('merge-0').parents[0] = 'previous-main';
+  nodes.get('short-0').parents[0] = 'previous-main';
+  const withOldMain = estimateInactivity({ nodes, refs: map({ main }), now: attentionNow });
+  assert.equal(withOldMain.minutes, 12, 'one older mainline interval must not outvote six independent recent short directions');
+  nodes.set('old-side-base', attentionNode(['root'], 8));
+  nodes.set('old-side-head', attentionNode(['old-side-base'], 4));
+  nodes.get('previous-main').parents.push('old-side-head');
+  assert.equal(estimateInactivity({ nodes, refs: map({ main }), now: attentionNow }).minutes, 12,
+    'one older integrated direction must not outweigh recent independent short development');
+  const continuing = cadenceFixture([['long', 1, 1000]]);
+  let previousMain = 'root';
+  for (let index = 0; index < 4; index++) {
+    const merge = `continuing-merge-${index}`;
+    continuing.nodes.set(merge, { parents: [previousMain, `long-${100 + 290 * index}`], date: new Date(attentionNow).toISOString() });
+    previousMain = merge;
+  }
+  continuing.refs.set('main', previousMain);
+  assert.equal(estimateInactivity(continuing).streamCount, 1);
+  assert.equal(estimateInactivity(continuing).minutes, 360);
+});
+
+test('a stopped repository keeps the threshold while branch age continues to advance', () => {
+  const fixture = cadenceFixture([['one', 2], ['two', 2]]), policy = estimateInactivity(fixture);
+  const render = now => prepareFlowGraph({ ...fixture, now, focusActive: true, inactivityMode: 'auto', inactivityPolicy: policy });
+  assert.equal(render(attentionNow).deferredCount, 0);
+  assert.equal(render(attentionNow + 12 * 60000).deferredCount, 2);
+  for (const days of [1, 20, 90]) {
+    assert.equal(estimateInactivity({ ...fixture, now: attentionNow + days * 86400000 }).minutes, 12);
+    const graph = render(attentionNow + days * 86400000);
+    assert.equal(graph.inactivityPolicy.minutes, 12); assert.equal(graph.deferredCount, 2);
+    assert.equal(graph.archived.length, 0); assert.equal(graph.focusReason, 'deferred');
+  }
+});
+
+test('minute-level manual deadlines retain pin, snooze, unknown dates and observed head-change grace', () => {
+  const nodes = map({ root: attentionNode([], 90), main: attentionNode(['root']), idle: attentionNode(['root'], 1),
+    pinned: attentionNode(['root'], 90), paused: attentionNode(['root']), future: attentionNode(['root'], -1) });
+  const refs = map({ main: 'main', idle: 'idle', pinned: 'pinned', paused: 'paused', future: 'future' });
+  const input = { nodes, refs, now: attentionNow, focusActive: true, inactivityMode: 'manual', manualInactiveMinutes: 5,
+    branchRules: [{ name: 'pinned', mode: 'pin' }, { name: 'paused', mode: 'snooze', sha: 'paused' }],
+    observedActivity: new Map([['idle', { sha: 'idle', at: attentionNow }]]) };
+  assert.deepEqual(prepareFlowGraph(input).deferredBranches.map(item => item.name), ['paused']);
+  assert.deepEqual(prepareFlowGraph({ ...input, now: attentionNow + 5 * 60000 }).deferredBranches.map(item => item.name), ['idle', 'paused']);
+  assert.deepEqual(prepareFlowGraph({ ...input, autoHideInactive: false, now: attentionNow + 5 * 60000 }).deferredBranches.map(item => item.name), ['paused']);
+});
 
 test('inactive branches stop anchoring old history while followed branches keep their real paths', () => {
   const nodes = map({ r: attentionNode([], 60), a: attentionNode(['r'], 50), b: attentionNode(['a'], 20),

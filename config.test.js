@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { encryptVault, decryptVault } from './core.js';
-import { ConfigError, MAX_CONFIG_BYTES, defaultSettings, validateSettings, validateAuth, validateConfig, serializeConfig, parseConfig, validateDisplayPreferences } from './config.js';
+import { ConfigError, MAX_CONFIG_BYTES, MANUAL_INACTIVE_MINUTES, defaultSettings, validateSettings, validateAuth, validateConfig, serializeConfig, parseConfig, validateDisplayPreferences } from './config.js';
 
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 const secret = 'synthetic-share-token-only';
@@ -42,18 +42,45 @@ test('active focus is enabled for older settings and preserves an explicit share
 
 test('branch attention settings survive sharing while older configurations get fresh defaults', () => {
   const older = validateSettings({ flow: { compressed: true, focusActive: true } });
-  assert.equal(older.flow.inactiveDays, 7);
+  assert.equal(older.flow.inactivityMode, 'auto');
+  assert.equal(older.flow.manualInactiveMinutes, 10080);
   assert.equal(older.flow.autoHideInactive, true);
   assert.deepEqual(older.flow.branchRules, []);
   const rules = [{ name: 'release/长期维护', mode: 'pin' }, { name: 'experiment/paused', mode: 'snooze', sha: 'a'.repeat(40) }];
-  const source = { ...base(), flow: { ...base().flow, autoHideInactive: false, inactiveDays: 14, branchRules: rules } };
+  const source = { ...base(), flow: { ...base().flow, autoHideInactive: false, inactivityMode: 'manual', manualInactiveMinutes: 15, branchRules: rules } };
   const parsed = parseConfig(serializeConfig(source));
-  assert.equal(parsed.flow.inactiveDays, 14);
+  assert.equal(parsed.flow.inactivityMode, 'manual');
+  assert.equal(parsed.flow.manualInactiveMinutes, 15);
   assert.equal(parsed.flow.autoHideInactive, false);
   assert.deepEqual(parsed.flow.branchRules, rules);
   parsed.flow.branchRules[0].name = 'edited/copy';
   assert.equal(rules[0].name, 'release/长期维护');
-  assert.equal(validateSettings({ flow: { inactiveDays: 0 } }).flow.inactiveDays, 0);
+  assert.equal(validateSettings({ flow: { inactiveDays: 0 } }).flow.autoHideInactive, false);
+});
+
+test('legacy day choices migrate as manual choices while zero stays disabled', () => {
+  for (const inactiveDays of [0, 1, 3, 7, 14, 30]) for (const autoHideInactive of [true, false]) {
+    const legacy = { ...base(), flow: { inactiveDays, autoHideInactive } };
+    const migrated = parseConfig(JSON.stringify(legacy));
+    assert.equal(migrated.flow.inactivityMode, 'manual');
+    assert.equal(migrated.flow.manualInactiveMinutes, inactiveDays ? inactiveDays * 1440 : 10080);
+    assert.equal(migrated.flow.autoHideInactive, inactiveDays ? autoHideInactive : false);
+    assert.equal(Object.hasOwn(migrated.flow, 'inactiveDays'), false);
+    assert.deepEqual(parseConfig(serializeConfig(migrated)), migrated);
+  }
+  assert.equal(validateSettings({ flow: { manualInactiveMinutes: 5 } }).flow.inactivityMode, 'manual');
+  assert.throws(() => validateSettings({ flow: { inactiveDays: 7, inactivityMode: 'auto' } }), ConfigError);
+  assert.throws(() => validateSettings({ flow: { inactiveDays: 7, manualInactiveMinutes: 15 } }), ConfigError);
+  assert.equal(validateSettings({ flow: { inactiveDays: 7, inactivityMode: 'manual', manualInactiveMinutes: 10080 } }).flow.manualInactiveMinutes, 10080);
+});
+
+test('automatic and manual settings round-trip every supported range without replacing the remembered manual value', () => {
+  for (const manualInactiveMinutes of MANUAL_INACTIVE_MINUTES) for (const inactivityMode of ['auto', 'manual']) {
+    const config = { ...base(), flow: { ...base().flow, inactivityMode, manualInactiveMinutes } };
+    assert.deepEqual(parseConfig(serializeConfig(config)), config);
+  }
+  for (const inactivityMode of [null, true, 0, '', 'AUTO', 'adaptive']) assert.throws(() => validateSettings({ flow: { inactivityMode } }), ConfigError);
+  for (const manualInactiveMinutes of [null, '5', false, 0, -1, 2, 1.5, NaN, Infinity, 43201]) assert.throws(() => validateSettings({ flow: { manualInactiveMinutes } }), ConfigError);
 });
 
 test('branch attention rejects ambiguous rules and unbounded or malformed values', () => {
@@ -77,10 +104,13 @@ test('branch attention rejects ambiguous rules and unbounded or malformed values
 });
 
 test('browser display preferences are bounded and cannot contain repository rules or credentials', () => {
-  const preference = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactiveDays: 14 };
+  const preference = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactivityMode: 'auto', manualInactiveMinutes: 15 };
   assert.deepEqual(validateDisplayPreferences(preference), preference);
   assert.equal(validateDisplayPreferences({ version: 1 }).autoHideInactive, true);
-  assert.equal(validateDisplayPreferences({ version: 1 }).inactiveDays, 7);
+  assert.equal(validateDisplayPreferences({ version: 1 }).inactivityMode, 'auto');
+  assert.equal(validateDisplayPreferences({ version: 1, inactiveDays: 14 }).manualInactiveMinutes, 20160);
+  assert.equal(validateDisplayPreferences({ version: 1, inactiveDays: 14 }).inactivityMode, 'manual');
+  assert.equal(validateDisplayPreferences({ version: 1, inactiveDays: 0 }).autoHideInactive, false);
   for (const forbidden of [{ repo: 'fixture/private' }, { token: secret }, { branchRules: [] }, { password }, { unknown: true }]) {
     assert.throws(() => validateDisplayPreferences({ ...preference, ...forbidden }), ConfigError);
   }

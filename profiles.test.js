@@ -58,6 +58,22 @@ test('a shared plaintext token is stored once and associated with multiple repos
   assert.equal(resolveProfileAuth(profiles.get(second.id), credentials).token, 'synthetic-replacement-token');
 });
 
+test('repository cards preserve migrated manual choices and remembered minutes through automatic mode', () => {
+  const storage = memoryStorage(), store = createProfileStore(storage);
+  const saved = store.save({ repo: 'fixture/observatory', settings: { flow: { inactiveDays: 14 } }, auth: { mode: 'none' } });
+  assert.equal(saved.settings.flow.inactivityMode, 'manual');
+  assert.equal(saved.settings.flow.manualInactiveMinutes, 20160);
+  const manual = store.save({ id: saved.id, settings: { ...saved.settings, flow: { ...saved.settings.flow, manualInactiveMinutes: 15 } } });
+  const automatic = store.save({ id: saved.id, settings: { ...manual.settings, flow: { ...manual.settings.flow, inactivityMode: 'auto' } } });
+  const reopened = createProfileStore(storage).get(saved.id);
+  assert.equal(reopened.settings.flow.inactivityMode, 'auto');
+  assert.equal(reopened.settings.flow.manualInactiveMinutes, 15);
+  assert.deepEqual(reopened.settings, automatic.settings);
+  const exported = parseConfig(serializeConfig({ app: 'git-pulse', version: 1, repo: reopened.repo, ...reopened.settings, auth: { mode: 'none' } }));
+  assert.equal(exported.flow.manualInactiveMinutes, 15);
+  assert.equal(exported.flow.inactivityMode, 'auto');
+});
+
 test('password credentials preserve the original encrypted vault for several repository cards', async () => {
   const storage = memoryStorage();
   const credentials = createCredentialStore(storage);

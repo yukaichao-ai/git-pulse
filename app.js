@@ -37,8 +37,8 @@ const flowView = createFlowView($('flowViewport'), {
   onStateChange: snapshot => {
     rememberDisplayPreferenceChange();
     if (!applyingSettings && state.client && !state.authConnecting) {
-      const { focusActive, autoHideInactive, inactiveDays, branchRules, compressed } = flowView.getSettings();
-      const signature = JSON.stringify([state.repo, focusActive, autoHideInactive, inactiveDays, branchRules, compressed]);
+      const { focusActive, autoHideInactive, inactivityMode, manualInactiveMinutes, branchRules, compressed } = flowView.getSettings();
+      const signature = JSON.stringify([state.repo, focusActive, autoHideInactive, inactivityMode, manualInactiveMinutes, branchRules, compressed]);
       if (signature !== attentionSignature) {
         if (connectionsUI?.saveCurrentSettings(currentSettings())) attentionSignature = signature;
       }
@@ -58,8 +58,8 @@ function setInspector(open) {
 }
 
 function displayPreferences() {
-  const { compressed, focusActive, autoHideInactive, inactiveDays } = flowView.getSettings();
-  return validateDisplayPreferences({ version: 1, compressed, focusActive, autoHideInactive, inactiveDays });
+  const { compressed, focusActive, autoHideInactive, inactivityMode, manualInactiveMinutes } = flowView.getSettings();
+  return validateDisplayPreferences({ version: 1, compressed, focusActive, autoHideInactive, inactivityMode, manualInactiveMinutes });
 }
 function loadDisplayPreferences() {
   try {
@@ -736,7 +736,7 @@ function applySettings(settings) {
   applyingSettings = true;
   try { flowView.setView({ ...settings.flow, mode: viewMode === 'history' ? '3d' : viewMode }); }
   finally { applyingSettings = false; }
-  attentionSignature = JSON.stringify([state.repo, settings.flow.focusActive, settings.flow.autoHideInactive, settings.flow.inactiveDays, settings.flow.branchRules, settings.flow.compressed]);
+  attentionSignature = JSON.stringify([state.repo, settings.flow.focusActive, settings.flow.autoHideInactive, settings.flow.inactivityMode, settings.flow.manualInactiveMinutes, settings.flow.branchRules, settings.flow.compressed]);
   displayPreferenceSignature = JSON.stringify(displayPreferences());
   state.clusterKey = '';
   state.graphSignature = '';

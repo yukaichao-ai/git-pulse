@@ -4,6 +4,8 @@ export const CONFIG_APP = 'git-pulse';
 export const CONFIG_VERSION = 1;
 export const MAX_CONFIG_BYTES = 128 * 1024;
 export const VIEW_PREFERENCES_KEY = 'git-pulse-display-preferences-v1';
+export const MANUAL_INACTIVE_MINUTES = Object.freeze([1, 5, 15, 30, 60, 180, 360, 720, 1440, 4320, 10080, 20160, 43200]);
+export const DEFAULT_MANUAL_INACTIVE_MINUTES = 10080;
 const encoder = new TextEncoder();
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
@@ -40,7 +42,7 @@ export function defaultSettings() {
   return {
     view: '3d', interval: 15,
     clustering: { maxGroups: 10, stopWords: [] },
-    flow: { compressed: true, focusActive: true, autoHideInactive: true, inactiveDays: 7, branchRules: [], yaw: -18, pitch: 34, zoom: 100 },
+    flow: { compressed: true, focusActive: true, autoHideInactive: true, inactivityMode: 'auto', manualInactiveMinutes: DEFAULT_MANUAL_INACTIVE_MINUTES, branchRules: [], yaw: -18, pitch: 34, zoom: 100 },
   };
 }
 
@@ -63,15 +65,25 @@ export function validateSettings(input = {}) {
     if (!word || word.length > 80) fail('停用词列表无效');
     if (!seen.has(word)) { seen.add(word); stopWords.push(word); }
   }
-  const flow = own(input, 'flow') ? record(input.flow, ['compressed', 'focusActive', 'autoHideInactive', 'inactiveDays', 'branchRules', 'yaw', 'pitch', 'zoom'], '汇合图设置格式无效') : {};
+  const flow = own(input, 'flow') ? record(input.flow, ['compressed', 'focusActive', 'autoHideInactive', 'inactiveDays', 'inactivityMode', 'manualInactiveMinutes', 'branchRules', 'yaw', 'pitch', 'zoom'], '汇合图设置格式无效') : {};
   const compressed = own(flow, 'compressed') ? flow.compressed : defaults.flow.compressed;
   if (typeof compressed !== 'boolean') fail('自动压缩设置无效');
   const focusActive = own(flow, 'focusActive') ? flow.focusActive : defaults.flow.focusActive;
   if (typeof focusActive !== 'boolean') fail('当前开发聚焦设置无效');
-  const autoHideInactive = own(flow, 'autoHideInactive') ? flow.autoHideInactive : defaults.flow.autoHideInactive;
+  let autoHideInactive = own(flow, 'autoHideInactive') ? flow.autoHideInactive : defaults.flow.autoHideInactive;
   if (typeof autoHideInactive !== 'boolean') fail('闲置分支收起开关无效');
-  const inactiveDays = own(flow, 'inactiveDays') ? flow.inactiveDays : defaults.flow.inactiveDays;
-  if (![0, 1, 3, 7, 14, 30].includes(inactiveDays)) fail('闲置分支收起时间无效');
+  const legacy = own(flow, 'inactiveDays');
+  if (legacy && ![0, 1, 3, 7, 14, 30].includes(flow.inactiveDays)) fail('闲置分支收起时间无效');
+  // Inspect the supplied fields before applying defaults. A previously chosen
+  // day value is a manual choice, including zero's disabled-hiding semantics.
+  const inactivityMode = own(flow, 'inactivityMode') ? flow.inactivityMode
+    : legacy || own(flow, 'manualInactiveMinutes') ? 'manual' : defaults.flow.inactivityMode;
+  if (!['auto', 'manual'].includes(inactivityMode)) fail('闲置期限模式无效');
+  const migratedMinutes = legacy && flow.inactiveDays > 0 ? flow.inactiveDays * 1440 : defaults.flow.manualInactiveMinutes;
+  const manualInactiveMinutes = own(flow, 'manualInactiveMinutes') ? flow.manualInactiveMinutes : migratedMinutes;
+  if (!MANUAL_INACTIVE_MINUTES.includes(manualInactiveMinutes)) fail('手动闲置期限无效');
+  if (legacy && (inactivityMode !== 'manual' || flow.inactiveDays > 0 && manualInactiveMinutes !== migratedMinutes)) fail('新旧闲置期限设置冲突');
+  if (legacy && flow.inactiveDays === 0) autoHideInactive = false;
   const rules = own(flow, 'branchRules') ? flow.branchRules : [];
   if (!Array.isArray(rules) || rules.length > 500) fail('分支关注规则无效');
   const branchRules = [], branchNames = new Set();
@@ -93,7 +105,8 @@ export function validateSettings(input = {}) {
       compressed,
       focusActive,
       autoHideInactive,
-      inactiveDays,
+      inactivityMode,
+      manualInactiveMinutes,
       branchRules,
       yaw: own(flow, 'yaw') ? numeric(flow.yaw, -65, 65, '旋转角度超出范围') : defaults.flow.yaw,
       pitch: own(flow, 'pitch') ? numeric(flow.pitch, 12, 65, '俯仰角度超出范围') : defaults.flow.pitch,
@@ -104,11 +117,12 @@ export function validateSettings(input = {}) {
 
 /** Only non-repository display preferences may be reused in an anonymous view. */
 export function validateDisplayPreferences(input) {
-  const keys = ['compressed', 'focusActive', 'autoHideInactive', 'inactiveDays'];
-  record(input, ['version', ...keys], '显示偏好格式无效');
+  const keys = ['compressed', 'focusActive', 'autoHideInactive', 'inactivityMode', 'manualInactiveMinutes'];
+  record(input, ['version', 'inactiveDays', ...keys], '显示偏好格式无效');
   if (input.version !== 1) fail('显示偏好版本无效');
   const flow = {};
   for (const key of keys) if (own(input, key)) flow[key] = input[key];
+  if (own(input, 'inactiveDays')) flow.inactiveDays = input.inactiveDays;
   const normalized = validateSettings({ flow }).flow;
   return { version: 1, ...Object.fromEntries(keys.map(key => [key, normalized[key]])) };
 }

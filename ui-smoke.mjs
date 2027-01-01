@@ -769,13 +769,16 @@ try {
       const host = attention.page.locator('#flowViewport');
       const focus = host.locator('input[aria-label="聚焦当前开发"]');
       const autoHide = host.locator('input[aria-label="收起闲置分支"]');
-      const inactivity = host.locator('select.flow-inactive-days');
+      const inactivity = host.locator('select.flow-inactive-minutes');
       const row = name => host.locator(`.flow-attention-row[data-branch="${name}"]`);
       const shown = n => host.locator(`.flow-node[data-sha="${sha(n)}"]`);
       await setFlowCompression(attention.page, false);
       await openBranchAttention(attention.page);
       assert.equal(await autoHide.isChecked(), true);
-      assert.equal(await inactivity.inputValue(), '7');
+      assert.equal(await inactivity.inputValue(), '10080');
+      assert.equal(await host.locator('select.flow-inactivity-mode').inputValue(), 'auto');
+      assert.equal(await inactivity.isVisible(), false);
+      assert.match(await host.locator('.flow-inactive-policy').innerText(), /6 小时.*样本不足/);
       assert.equal(await host.getAttribute('data-deferred-count'), '2');
       assert.equal(await row(names.idle).getAttribute('data-status'), 'inactive');
       assert.equal(await row(names.pinned).getAttribute('data-status'), 'inactive');
@@ -798,7 +801,7 @@ try {
 
       await setAutomaticHiding(attention.page, false);
       assert.equal(await host.getAttribute('data-auto-hide-inactive'), 'false');
-      assert.equal(await inactivity.inputValue(), '7', 'switching automatic hiding off must keep the chosen period');
+      assert.equal(await inactivity.inputValue(), '10080', 'switching automatic hiding off must keep the remembered manual period');
       assert.equal(await shown(6).count(), 1, 'the automatic idle branch must return when its switch is off');
       assert.equal(await shown(7).count(), 0, 'manual current-head snoozes must remain effective with automatic hiding off');
       assert.equal(await host.getAttribute('data-deferred-count'), '1');
@@ -809,7 +812,8 @@ try {
       const sharedText = await attention.page.evaluate(() => navigator.clipboard.readText());
       const sharedConfig = JSON.parse(sharedText);
       assert.equal(sharedConfig.flow.autoHideInactive, false);
-      assert.equal(sharedConfig.flow.inactiveDays, 7);
+      assert.equal(sharedConfig.flow.inactivityMode, 'auto');
+      assert.equal(sharedConfig.flow.manualInactiveMinutes, 10080);
       assert.deepEqual([...sharedConfig.flow.branchRules].sort((a, b) => a.name.localeCompare(b.name)), [
         { name: names.snoozed, mode: 'snooze', sha: sha(7) },
         { name: names.pinned, mode: 'pin' },
@@ -826,8 +830,8 @@ try {
       assert.equal(await shown(7).count(), 1, 'restoring automatic attention must remove the current-head snooze');
       await setBranchAttention(attention.page, names.pinned, 'auto');
       assert.equal(await row(names.pinned).getAttribute('data-status'), 'active');
-      await inactivity.selectOption('0');
-      assert.equal(await host.getAttribute('data-inactive-days'), '0');
+      await setAutomaticHiding(attention.page, false);
+      assert.equal(await host.getAttribute('data-auto-hide-inactive'), 'false');
       assert.equal(await host.getAttribute('data-deferred-count'), '0');
       assert.equal(await shown(6).count(), 1, 'disabling automatic inactivity must reveal old unmerged work');
 
@@ -835,7 +839,7 @@ try {
       await attention.page.locator('#configText').fill(sharedText);
       const beforeImport = attention.api.requests.length;
       await attention.page.locator('#importConfig').click();
-      await attention.page.waitForFunction(() => document.querySelector('#flowViewport')?.dataset.inactiveDays === '7');
+      await attention.page.waitForFunction(() => document.querySelector('#flowViewport')?.dataset.inactivityMode === 'auto' && document.querySelector('#flowViewport')?.dataset.manualInactiveMinutes === '10080');
       assert.equal(attention.api.requests.length, beforeImport);
       assert.equal(await autoHide.isChecked(), false, 'sharing must round-trip a disabled automatic hiding switch');
       assert.equal(await row(names.snoozed).getAttribute('data-status'), 'snooze');
@@ -847,7 +851,9 @@ try {
 
       const legacyConfig = structuredClone(sharedConfig);
       delete legacyConfig.flow.autoHideInactive;
-      delete legacyConfig.flow.inactiveDays;
+      delete legacyConfig.flow.inactivityMode;
+      delete legacyConfig.flow.manualInactiveMinutes;
+      legacyConfig.flow.inactiveDays = 14;
       delete legacyConfig.flow.branchRules;
       await attention.page.locator('#shareSettings').click();
       await attention.page.locator('#configText').fill(JSON.stringify(legacyConfig));
@@ -855,13 +861,16 @@ try {
       await attention.page.locator('#importConfig').click();
       assert.equal(attention.api.requests.length, beforeLegacyImport);
       assert.equal(await autoHide.isChecked(), true, 'older configuration must default to automatic hiding enabled');
-      assert.equal(await inactivity.inputValue(), '7');
+      assert.equal(await inactivity.inputValue(), '20160');
+      assert.equal(await host.locator('select.flow-inactivity-mode').inputValue(), 'manual');
       assert.equal(await row(names.snoozed).getAttribute('data-status'), 'active');
       await attention.page.locator('#closeConfig').click();
       await attention.page.locator('#shareSettings').click();
       const normalizedLegacy = JSON.parse(await attention.page.locator('#configText').inputValue());
       assert.equal(normalizedLegacy.flow.autoHideInactive, true);
-      assert.equal(normalizedLegacy.flow.inactiveDays, 7);
+      assert.equal(normalizedLegacy.flow.inactivityMode, 'manual');
+      assert.equal(normalizedLegacy.flow.manualInactiveMinutes, 20160);
+      assert.equal(Object.hasOwn(normalizedLegacy.flow, 'inactiveDays'), false);
       assert.deepEqual(normalizedLegacy.flow.branchRules, []);
       await attention.page.locator('#closeConfig').click();
 
@@ -903,6 +912,62 @@ try {
       await attention.context.close();
     }
   });
+  await check('Automatic inactivity adapts to minute cadence, preserves manual choices and ages branches on unchanged refreshes', async () => {
+    const adaptive = await fixtureContext(), at = Date.now();
+    const timed = (id, parents, minutesAgo) => {
+      const result = node(id, parents, 'Synthetic adaptive development');
+      result.commit.author.date = result.commit.committer.date = new Date(at - minutesAgo * 60000).toISOString();
+      return result;
+    };
+    adaptive.api.commits = [timed('1', [], 90 * 1440), timed('2', ['1'], 20),
+      timed('3', ['2'], 6), timed('4', ['3'], 4), timed('5', ['4'], 2), timed('6', ['5'], 0),
+      timed('7', ['2'], 6), timed('8', ['7'], 4), timed('9', ['8'], 2), timed('a', ['9'], 0),
+      timed('b', ['1'], 30)];
+    adaptive.api.branches = [{ name: 'main', commit: { sha: sha('2') } },
+      { name: 'agent/alpha', commit: { sha: sha('6') } }, { name: 'agent/beta', commit: { sha: sha('a') } },
+      { name: 'experiment/idle', commit: { sha: sha('b') } }];
+    try {
+      await adaptive.context.addInitScript(now => { Date.now = () => now; }, at);
+      await adaptive.page.goto(base, { waitUntil: 'networkidle' });
+      await adaptive.page.locator('#settings').click(); await adaptive.page.locator('#repo').fill(repo);
+      await newCredential(adaptive.page, { save: false });
+      await adaptive.page.locator('#authForm button[type=submit]').click();
+      await adaptive.page.locator('#authDialog').waitFor({ state: 'hidden' });
+      await adaptive.page.waitForFunction(() => document.getElementById('commits').textContent === '11');
+      await adaptive.page.locator('#pause').click();
+      await openBranchAttention(adaptive.page);
+      const host = adaptive.page.locator('#flowViewport'), mode = host.locator('select.flow-inactivity-mode');
+      const manual = host.locator('select.flow-inactive-minutes');
+      assert.equal(await mode.inputValue(), 'auto');
+      assert.equal(await host.getAttribute('data-inactive-minutes'), '12');
+      assert.equal(await host.getAttribute('data-inactivity-source'), 'cadence');
+      assert.equal(await host.getAttribute('data-deferred-count'), '1');
+      assert.match(await host.locator('.flow-inactive-policy').innerText(), /12 分钟.*2 个方向/);
+      const requests = adaptive.api.requests.length;
+      await mode.selectOption('manual'); await manual.selectOption('5');
+      assert.equal(await host.getAttribute('data-inactive-minutes'), '5');
+      await mode.selectOption('auto');
+      assert.equal(await manual.isVisible(), false);
+      assert.equal(await host.getAttribute('data-manual-inactive-minutes'), '5');
+      assert.equal(await host.getAttribute('data-inactive-minutes'), '12');
+      await mode.selectOption('manual');
+      assert.equal(await manual.inputValue(), '5');
+      await manual.selectOption('60'); await mode.selectOption('auto'); await mode.selectOption('manual');
+      assert.equal(await manual.inputValue(), '60');
+      await manual.selectOption('5'); await mode.selectOption('auto');
+      assert.equal(adaptive.api.requests.length, requests, 'mode and range changes must not request more GitHub data');
+      await capture(adaptive.page, 'flow-adaptive-attention.png', 'Synthetic minute-level adaptive branch attention with its observed cadence');
+      await adaptive.page.evaluate(now => { Date.now = () => now; }, at + 13 * 60000);
+      await adaptive.page.locator('#refresh').click();
+      await adaptive.page.waitForFunction(() => document.querySelector('#flowViewport').dataset.deferredCount === '3');
+      assert.equal(await host.getAttribute('data-inactive-minutes'), '12', 'the threshold must stay anchored while branch age advances');
+      assert.equal(await host.getAttribute('data-manual-inactive-minutes'), '5');
+      assert.notEqual(await host.locator('.flow-focus-status').getAttribute('data-reason'), 'integrated');
+      await setAutomaticHiding(adaptive.page, false);
+      assert.equal(await host.getAttribute('data-deferred-count'), '0');
+      await mode.selectOption('manual'); assert.equal(await manual.inputValue(), '5');
+    } finally { await adaptive.context.close(); }
+  });
   await check('Anonymous demo remembers display switches and the idle period across reloads without storing repository credentials', async () => {
     const preferences = await fixtureContext();
     try {
@@ -913,15 +978,16 @@ try {
       const focus = host.locator('input[aria-label="聚焦当前开发"]');
       const compression = host.locator('input[aria-label="自动收拢历史"]');
       const autoHide = host.locator('input[aria-label="收起闲置分支"]');
-      const inactivity = host.locator('select.flow-inactive-days');
+      const inactivity = host.locator('select.flow-inactive-minutes');
       await openBranchAttention(preferences.page);
-      await inactivity.selectOption('14');
+      await host.locator('select.flow-inactivity-mode').selectOption('manual');
+      await inactivity.selectOption('15');
       await setAutomaticHiding(preferences.page, false);
       await focus.uncheck();
       await setFlowCompression(preferences.page, false);
-      const disabled = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactiveDays: 14 };
+      const disabled = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactivityMode: 'manual', manualInactiveMinutes: 15 };
       assert.deepEqual(await displayPreferences(preferences.page), disabled,
-        'page preference storage must contain only the four display settings and its version');
+        'page preference storage must contain only display switches, mode, remembered minutes and its version');
       assert.equal((await savedProfiles(preferences.page)).length, 0);
       assert.equal((await savedCredentials(preferences.page)).length, 0);
 
@@ -932,14 +998,15 @@ try {
       assert.equal(await focus.isChecked(), false);
       assert.equal(await compression.isChecked(), false);
       assert.equal(await autoHide.isChecked(), false);
-      assert.equal(await inactivity.inputValue(), '14');
+      assert.equal(await inactivity.inputValue(), '15');
       assert.deepEqual(await displayPreferences(preferences.page), disabled);
 
       await focus.check();
       await setFlowCompression(preferences.page, true);
       await setAutomaticHiding(preferences.page, true);
-      await inactivity.selectOption('3');
-      const enabled = { version: 1, compressed: true, focusActive: true, autoHideInactive: true, inactiveDays: 3 };
+      await inactivity.selectOption('180');
+      await host.locator('select.flow-inactivity-mode').selectOption('auto');
+      const enabled = { version: 1, compressed: true, focusActive: true, autoHideInactive: true, inactivityMode: 'auto', manualInactiveMinutes: 180 };
       assert.deepEqual(await displayPreferences(preferences.page), enabled);
       await preferences.page.reload({ waitUntil: 'networkidle' });
       await preferences.page.locator('#demo').click();
@@ -948,7 +1015,8 @@ try {
       assert.equal(await focus.isChecked(), true);
       assert.equal(await compression.isChecked(), true);
       assert.equal(await autoHide.isChecked(), true);
-      assert.equal(await inactivity.inputValue(), '3');
+      assert.equal(await inactivity.inputValue(), '180');
+      assert.equal(await host.locator('select.flow-inactivity-mode').inputValue(), 'auto');
       assert.deepEqual(await displayPreferences(preferences.page), enabled);
       assert.equal(preferences.api.requests.length, 0, 'anonymous demo preferences must not trigger GitHub requests');
       assert.equal((await savedProfiles(preferences.page)).length, 0);
@@ -970,6 +1038,10 @@ try {
       await saved.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
       const credential = (await savedCredentials(saved.page))[0];
       const originalProfileId = (await savedProfiles(saved.page)).find(profile => profile.repo === repo).id;
+      await openBranchAttention(saved.page);
+      await saved.page.locator('#flowViewport select.flow-inactivity-mode').selectOption('manual');
+      await saved.page.locator('#flowViewport select.flow-inactive-minutes').selectOption('15');
+      await saved.page.locator('#flowViewport select.flow-inactivity-mode').selectOption('auto');
       await setBranchAttention(saved.page, names.snoozed, 'snooze');
       await saved.page.waitForFunction(({ repository, branch, head }) => {
         const profile = JSON.parse(localStorage.getItem('git-pulse-profiles-v1')).profiles.find(item => item.repo === repository);
@@ -979,11 +1051,12 @@ try {
       await saved.page.locator('#demo').click();
       await saved.page.locator('#flowViewport .flow-node').first().waitFor({ state: 'visible' });
       await openBranchAttention(saved.page);
-      await saved.page.locator('#flowViewport select.flow-inactive-days').selectOption('14');
+      await saved.page.locator('#flowViewport select.flow-inactivity-mode').selectOption('manual');
+      await saved.page.locator('#flowViewport select.flow-inactive-minutes').selectOption('20160');
       await setAutomaticHiding(saved.page, false);
       await saved.page.locator('#flowViewport input[aria-label="聚焦当前开发"]').uncheck();
       await setFlowCompression(saved.page, false);
-      const anonymousDefaults = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactiveDays: 14 };
+      const anonymousDefaults = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactivityMode: 'manual', manualInactiveMinutes: 20160 };
       assert.deepEqual(await displayPreferences(saved.page), anonymousDefaults);
       await saved.page.locator('#savedProfiles .saved-profile-open').filter({ hasText: repo }).click();
       await saved.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
@@ -991,7 +1064,8 @@ try {
       assert.equal(await saved.page.locator('#flowViewport input[aria-label="聚焦当前开发"]').isChecked(), true);
       assert.equal(await saved.page.locator('#flowViewport input[aria-label="自动收拢历史"]').isChecked(), true);
       assert.equal(await saved.page.locator('#flowViewport input[aria-label="收起闲置分支"]').isChecked(), true);
-      assert.equal(await saved.page.locator('#flowViewport select.flow-inactive-days').inputValue(), '7');
+      assert.equal(await saved.page.locator('#flowViewport select.flow-inactive-minutes').inputValue(), '15');
+      assert.equal(await saved.page.locator('#flowViewport select.flow-inactivity-mode').inputValue(), 'auto');
       assert.deepEqual(await displayPreferences(saved.page), anonymousDefaults,
         'opening a repository card must use its own settings without replacing the anonymous page defaults');
       assert.equal(await saved.page.locator(`.flow-attention-row[data-branch="${names.snoozed}"]`).getAttribute('data-status'), 'snooze');

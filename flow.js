@@ -8,6 +8,98 @@ const asSet = value => value instanceof Set ? value : new Set(value || []);
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 const INACTIVE_OPTIONS = [0, 1, 3, 7, 14, 30];
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const CADENCE_FALLBACK_MINUTES = 360;
+const median = values => {
+  const ordered = [...values].sort((a, b) => a - b), middle = Math.floor(ordered.length / 2);
+  return ordered.length % 2 ? ordered[middle] : (ordered[middle - 1] + ordered[middle]) / 2;
+};
+
+export function formatInactiveMinutes(minutes) {
+  if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${minutes} 分钟`;
+}
+
+/** Estimate from loaded history only. Each independent first-parent direction
+ * gets one vote, regardless of its commit volume or number of ref aliases. */
+export function estimateInactivity({ nodes = new Map(), refs = new Map(), main = 'main', now = Date.now(), previous = null } = {}) {
+  const signature = JSON.stringify([main, [...refs].sort(([a], [b]) => a.localeCompare(b)),
+    [...nodes].map(([sha, item]) => [sha, item.date, parentsOf(item)]).sort(([a], [b]) => a.localeCompare(b))]);
+  // Freeze sample eligibility as well as its window until data changes. In
+  // particular, a future-dated commit must not silently age into the sample.
+  if (previous?.signature === signature) return previous;
+  const sampledAt = Number.isFinite(now) ? now : Date.now();
+  const mainHead = refs.get(main), mainIncluded = traceFlowAncestors(mainHead ? [mainHead] : [], nodes).visited;
+  const mainSpine = new Set();
+  for (let sha = mainHead; sha && nodes.has(sha) && !mainSpine.has(sha); sha = parentsOf(nodes.get(sha))[0]) mainSpine.add(sha);
+  const walk = (head, side) => {
+    const path = [], visited = new Set();
+    for (let sha = head; sha && nodes.has(sha) && !visited.has(sha) && path.length < 256; sha = parentsOf(nodes.get(sha))[0]) {
+      if (side && mainSpine.has(sha)) break;
+      visited.add(sha); path.push(sha);
+    }
+    return { head, path };
+  };
+  const sideHeads = new Set([...refs].filter(([name, sha]) => name !== main && !mainIncluded.has(sha)).map(([, sha]) => sha));
+  // A short-lived branch still supplies real development evidence after its
+  // merge. The merge timestamp itself never supplies a cadence sample.
+  for (const sha of mainSpine) for (const parent of parentsOf(nodes.get(sha)).slice(1)) if (!mainSpine.has(parent)) sideHeads.add(parent);
+  const sidePaths = [...sideHeads].map(head => walk(head, true));
+  const nestedHeads = new Set(), inspected = new Set();
+  // Independence is checked across the entire loaded first-parent chain, not
+  // just the bounded sampling path. Old aliases on one long branch get no vote.
+  for (const head of sideHeads) {
+    for (let sha = parentsOf(nodes.get(head))[0]; sha && nodes.has(sha) && !mainSpine.has(sha) && !inspected.has(sha); sha = parentsOf(nodes.get(sha))[0]) {
+      inspected.add(sha);
+      if (sideHeads.has(sha)) nestedHeads.add(sha);
+    }
+  }
+  const paths = [...(mainHead ? [walk(mainHead, false)] : []), ...sidePaths.filter(({ head }) => !nestedHeads.has(head))];
+  const uses = new Map();
+  // Ownership also uses the full loaded chain. Otherwise a common stem beyond
+  // one busy direction's sampling bound could look unique to a slower branch.
+  for (const { head } of paths) {
+    const visited = new Set();
+    let shared = false;
+    for (let sha = head; sha && nodes.has(sha) && !visited.has(sha); sha = parentsOf(nodes.get(sha))[0]) {
+      if (head !== mainHead && mainSpine.has(sha) || uses.get(sha) === null) break;
+      visited.add(sha);
+      if (uses.has(sha) && uses.get(sha) !== head) shared = true;
+      uses.set(sha, shared ? null : head);
+    }
+  }
+  const eligible = new Map();
+  for (const [sha, owner] of uses) {
+    const item = nodes.get(sha), timestamp = Date.parse(item?.date);
+    if (owner !== null && parentsOf(item).length <= 1 && Number.isFinite(timestamp) && timestamp <= sampledAt) eligible.set(sha, Math.floor(timestamp / 1000) * 1000);
+  }
+  const anchorAt = eligible.size ? Math.max(...eligible.values()) : null;
+  const streams = [], shortTimes = [];
+  for (const { head, path } of paths) {
+    const times = [...new Set(path.map(sha => eligible.get(sha)).filter(timestamp => timestamp !== undefined && timestamp >= anchorAt - 30 * DAY_MS))]
+      .sort((a, b) => b - a).slice(0, 64);
+    if (times.length === 1 && head !== mainHead) shortTimes.push(times[0]);
+    if (times.length < 2) continue;
+    const intervals = times.slice(1).map((timestamp, index) => times[index] - timestamp);
+    streams.push({ interval: median(intervals), samples: intervals.length });
+  }
+  // One-commit branches have no within-branch interval. Four independent short
+  // paths with distinct times can instead establish their completion rhythm.
+  // Each independent short direction gets one vote at their median rhythm,
+  // just like a longer direction. Commits and merge count never add votes.
+  const shortSamples = [...new Set(shortTimes)].sort((a, b) => b - a).slice(0, 64);
+  const shortIntervals = shortSamples.length >= 4 ? shortSamples.slice(1).map((timestamp, index) => shortSamples[index] - timestamp) : [];
+  const ordered = [...streams.map(stream => stream.interval), ...(shortIntervals.length ? shortSamples.map(() => median(shortIntervals)) : [])].sort((a, b) => a - b);
+  const intervalMs = ordered.length ? ordered[Math.ceil(ordered.length * .75) - 1] : null;
+  const sparse = streams.length < 2 && !shortIntervals.length;
+  const estimated = intervalMs === null ? CADENCE_FALLBACK_MINUTES : Math.ceil(intervalMs * 6 / MINUTE_MS);
+  const minutes = clamp(sparse ? Math.max(CADENCE_FALLBACK_MINUTES, estimated) : estimated, 5, 43200);
+  return { minutes, method: sparse ? 'sparse' : 'cadence', intervalMs,
+    streamCount: streams.length + (shortIntervals.length ? shortSamples.length : 0),
+    sampleCount: streams.reduce((sum, stream) => sum + stream.samples, 0) + shortIntervals.length,
+    shortDirectionCount: shortIntervals.length ? shortSamples.length : 0, anchorAt, sampledAt, signature };
+}
 function copyBranchRules(value) {
   const rules = new Map();
   for (const item of Array.isArray(value) ? value : []) {
@@ -19,18 +111,18 @@ function copyBranchRules(value) {
   return [...rules.values()];
 }
 
-function branchAttention({ name, sha, nodes, rule, inactiveDays, autoHideInactive, observedActivity, now, applied }) {
+function branchAttention({ name, sha, nodes, rule, inactiveMinutes, autoHideInactive, observedActivity, now, applied }) {
   const node = nodes.get(sha), committedAt = Date.parse(node?.date);
   const observation = observedActivity instanceof Map ? observedActivity.get(name) : null;
-  const observedAt = observation?.sha === sha && Number.isFinite(observation.at) ? observation.at : -Infinity;
+  const observedAt = observation?.sha === sha && Number.isFinite(observation.at) && observation.at <= now ? observation.at : -Infinity;
   let status = 'active';
   if (rule?.mode === 'pin') status = 'pinned';
   else if (rule?.mode === 'snooze' && rule.sha === sha) status = 'snooze';
   // A pause belongs to one exact head. Its replacement returns immediately,
   // even when that commit carries an old author/committer timestamp.
   else if (rule?.mode === 'snooze' && rule.sha !== sha) status = 'active';
-  else if (!node || !Number.isFinite(committedAt)) status = 'unknown';
-  else if (autoHideInactive && inactiveDays > 0 && now - Math.max(committedAt, observedAt) >= inactiveDays * DAY_MS) status = 'inactive';
+  else if (!node || !Number.isFinite(committedAt) || committedAt > now) status = 'unknown';
+  else if (autoHideInactive && inactiveMinutes > 0 && now - Math.max(committedAt, observedAt) >= inactiveMinutes * MINUTE_MS) status = 'inactive';
   return { name, sha, status, mode: rule?.mode === 'pin' ? 'pin' : rule?.mode === 'snooze' && rule.sha === sha ? 'snooze' : 'auto',
     deferred: applied && (status === 'snooze' || status === 'inactive') };
 }
@@ -116,11 +208,16 @@ function activeHistoryScope({ nodes, included, children, mainHead, mainIncluded,
  */
 export function prepareFlowGraph({ nodes = new Map(), refs = new Map(), main = 'main',
   selected = '', compressed = true, focusActive = false, inactiveDays = 0, autoHideInactive = true, branchRules = [], observedActivity = new Map(),
+  inactivityMode, manualInactiveMinutes = DEFAULT_MANUAL_INACTIVE_MINUTES, inactivityPolicy = null,
   now = Date.now(), expanded = new Set(), filterHeads = null, maxNodes = 420, integratingHeads = new Set() } = {}) {
   const mainHead = refs.get(main) || '';
   const mainTrace = traceFlowAncestors(mainHead ? [mainHead] : [], nodes);
   const attentionApplied = focusActive && filterHeads === null;
-  const attentionDays = INACTIVE_OPTIONS.includes(inactiveDays) ? inactiveDays : 0;
+  const clock = Number.isFinite(now) ? now : Date.now();
+  const attentionMode = inactivityMode === 'auto' ? 'auto' : 'manual';
+  const manualMinutes = inactivityMode === undefined ? (INACTIVE_OPTIONS.includes(inactiveDays) ? inactiveDays * 1440 : 0)
+    : MANUAL_INACTIVE_MINUTES.includes(manualInactiveMinutes) ? manualInactiveMinutes : DEFAULT_MANUAL_INACTIVE_MINUTES;
+  const policy = attentionMode === 'auto' ? inactivityPolicy || estimateInactivity({ nodes, refs, main, now: clock }) : { minutes: manualMinutes, method: 'manual' };
   const rules = new Map(copyBranchRules(branchRules).map(rule => [rule.name, rule]));
   const attention = [], deferredBranches = [];
   const refNames = new Map();
@@ -134,8 +231,8 @@ export function prepareFlowGraph({ nodes = new Map(), refs = new Map(), main = '
     if (name === main) continue;
     if (mainHead && mainTrace.visited.has(sha)) archived.push({ name, sha });
     else {
-      const item = branchAttention({ name, sha, nodes, rule: rules.get(name), inactiveDays: attentionDays,
-        autoHideInactive, observedActivity, now: Number.isFinite(now) ? now : Date.now(), applied: attentionApplied });
+      const item = branchAttention({ name, sha, nodes, rule: rules.get(name), inactiveMinutes: policy.minutes,
+        autoHideInactive, observedActivity, now: clock, applied: attentionApplied });
       attention.push(item);
       if (item.deferred) deferredBranches.push({ name, sha, reason: item.status });
       else { effectiveHeads.add(sha); activeHeads.add(sha); }
@@ -218,7 +315,8 @@ export function prepareFlowGraph({ nodes = new Map(), refs = new Map(), main = '
     hiddenCount: included.size - retained.size, omittedCount: retained.size - visible.size,
     compressed, selected, focusActive, focusApplied: focus.focusApplied, focusHidden: focus.focusHidden,
     focusHiddenCount: focus.focusHidden.size, focusConnections: focus.focusConnections,
-    focusReason: focus.focusReason, activeHeads, integratingHeads: integrations, integrationBase, inactiveDays: attentionDays, autoHideInactive, branchAttention: attention,
+    focusReason: focus.focusReason, activeHeads, integratingHeads: integrations, integrationBase,
+    inactiveDays: policy.minutes / 1440, inactivityMode: attentionMode, inactivityPolicy: policy, autoHideInactive, branchAttention: attention,
     deferredBranches, deferredCount: deferredBranches.length, attentionApplied };
 }
 
@@ -337,12 +435,13 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
   const document = host.ownerDocument;
   const window = document.defaultView;
   let payload = null, graph = null, world = null;
-  let mode = '3d', compressed = true, focusActive = true, autoHideInactive = true, inactiveDays = 7, branchRules = [], yaw = -18, pitch = 34, zoom = 100, maxNodes = 160;
+  let mode = '3d', compressed = true, focusActive = true, autoHideInactive = true, inactivityMode = 'auto', manualInactiveMinutes = DEFAULT_MANUAL_INACTIVE_MINUTES, branchRules = [], yaw = -18, pitch = 34, zoom = 100, maxNodes = 160;
   let selected = '', frame = 0, motionTimer = 0, disposed = false, hadData = false;
   let previousIds = new Set(), currentArrivals = new Set(), currentIntegrations = new Set();
   const arrivalDeadlines = new Map();
   const observedActivity = new Map();
   let observedRefs = new Map(), hasRefBaseline = false, attentionSignature = '';
+  let cadencePolicy = null;
   let expanded = new Set(), laneOrder = new Map();
   let projected = new Map(), nodeButtons = new Map(), edgePaths = [], foldButtons = [];
   let projectionBounds = null;
@@ -355,7 +454,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
   host.dataset.compressed = String(compressed);
   host.dataset.focusActive = String(focusActive);
   host.dataset.autoHideInactive = String(autoHideInactive);
-  host.dataset.inactiveDays = String(inactiveDays); host.dataset.deferredCount = '0';
+  host.dataset.inactivityMode = inactivityMode; host.dataset.manualInactiveMinutes = String(manualInactiveMinutes); host.dataset.deferredCount = '0';
   const toolbar = element(document, 'div', 'flow-controls');
   const focusLabel = element(document, 'label', 'flow-switch flow-focus-switch');
   const focusInput = element(document, 'input'); focusInput.type = 'checkbox'; focusInput.checked = true;
@@ -395,17 +494,25 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
   const attentionDetails = element(document, 'details', 'flow-attention'); attentionDetails.setAttribute('aria-label', '分支关注');
   const attentionSummary = element(document, 'summary', 'flow-attention-summary', '分支管理');
   const attentionBody = element(document, 'div', 'flow-attention-body');
-  const inactiveLabel = element(document, 'label', 'flow-inactive-label', '闲置期限');
-  const inactiveSelect = element(document, 'select', 'flow-inactive-days'); inactiveSelect.setAttribute('aria-label', '自动收起长期未更新分支');
-  for (const days of INACTIVE_OPTIONS) {
-    const option = element(document, 'option', '', days ? `${days} 天未更新` : '不自动收起'); option.value = String(days); inactiveSelect.append(option);
+  const inactivityModeLabel = element(document, 'label', 'flow-inactive-label', '期限模式');
+  const inactivityModeSelect = element(document, 'select', 'flow-inactivity-mode'); inactivityModeSelect.setAttribute('aria-label', '闲置期限模式');
+  for (const [value, label] of [['auto', '自动适应提交节奏'], ['manual', '手动指定期限']]) {
+    const option = element(document, 'option', '', label); option.value = value; inactivityModeSelect.append(option);
   }
-  inactiveSelect.value = String(inactiveDays); inactiveLabel.append(inactiveSelect);
+  inactivityModeSelect.value = inactivityMode; inactivityModeLabel.append(inactivityModeSelect);
+  const inactiveLabel = element(document, 'label', 'flow-inactive-label', '手动期限');
+  const inactiveSelect = element(document, 'select', 'flow-inactive-minutes'); inactiveSelect.setAttribute('aria-label', '手动闲置期限');
+  for (const minutes of MANUAL_INACTIVE_MINUTES) {
+    const option = element(document, 'option', '', `${formatInactiveMinutes(minutes)}未更新`); option.value = String(minutes); inactiveSelect.append(option);
+  }
+  inactiveSelect.value = String(manualInactiveMinutes); inactiveLabel.append(inactiveSelect); inactiveLabel.hidden = true;
+  const inactivityHint = element(document, 'p', 'flow-inactive-policy'); inactivityHint.setAttribute('role', 'status');
+  inactivityHint.title = '仅分析已加载历史；排除合并节点、共享祖先、重复日期与无效或未来日期。各独立方向等权，不因某个分支提交更多而加权。';
   const attentionNote = element(document, 'p', 'flow-attention-note');
-  attentionNote.textContent = '自动收起依据头提交日期与本页面观察到的变化。新提交会恢复关注；收起不代表已合并，不会改动 GitHub。';
+  attentionNote.textContent = '闲置时长参考头提交日期与本页面观察到的变化，不等于推送时间。新变化恢复关注，始终关注不收起；收起不代表已合并，不会改动 GitHub。';
   const attentionList = element(document, 'div', 'flow-attention-list'); attentionList.setAttribute('role', 'list');
   attentionList.setAttribute('aria-label', '未合入分支的关注设置');
-  attentionBody.append(autoHideLabel, inactiveLabel, attentionNote, attentionList); attentionDetails.append(attentionSummary, attentionBody);
+  attentionBody.append(autoHideLabel, inactivityModeLabel, inactiveLabel, inactivityHint, attentionNote, attentionList); attentionDetails.append(attentionSummary, attentionBody);
   toolbar.append(attentionDetails);
   const stage = element(document, 'div', 'flow-stage');
   const scene = svg(document, 'svg', { class: 'flow-scene', role: 'img', 'aria-label': '三维开发汇合图，节点与连线来自真实 Git 父子关系' });
@@ -450,13 +557,37 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
   }
 
   function viewState() {
-    return { mode, compressed, focusActive, autoHideInactive, inactiveDays, branchRules: copyBranchRules(branchRules), yaw, pitch, zoom, selected, visible: graph?.visible.size || 0,
+    return { mode, compressed, focusActive, autoHideInactive, inactivityMode, manualInactiveMinutes, branchRules: copyBranchRules(branchRules), yaw, pitch, zoom, selected, visible: graph?.visible.size || 0,
       collapsed: graph?.hiddenCount || 0, archived: graph?.archived.length || 0,
       focusHiddenCount: graph?.focusHiddenCount || 0, focusApplied: graph?.focusApplied || false,
       focusReason: graph?.focusReason || (focusActive ? 'no-main' : 'off'),
       deferredBranches: (graph?.deferredBranches || []).map(item => ({ ...item })), deferredCount: graph?.deferredCount || 0 };
   }
   function notify() { onStateChange(viewState()); }
+  function applyInactivitySettings(next) {
+    if (['auto', 'manual'].includes(next.inactivityMode)) inactivityMode = next.inactivityMode;
+    if (MANUAL_INACTIVE_MINUTES.includes(next.manualInactiveMinutes)) manualInactiveMinutes = next.manualInactiveMinutes;
+    if (next.inactivityMode === undefined && next.manualInactiveMinutes === undefined && INACTIVE_OPTIONS.includes(next.inactiveDays)) {
+      inactivityMode = 'manual';
+      if (next.inactiveDays) manualInactiveMinutes = next.inactiveDays * 1440;
+      else autoHideInactive = false;
+    }
+  }
+  function renderInactivityPolicy() {
+    const policy = graph?.inactivityPolicy || cadencePolicy || { minutes: CADENCE_FALLBACK_MINUTES, method: 'sparse', streamCount: 0 };
+    host.dataset.inactivityMode = inactivityMode;
+    host.dataset.manualInactiveMinutes = String(manualInactiveMinutes);
+    host.dataset.inactiveMinutes = String(inactivityMode === 'manual' ? manualInactiveMinutes : policy.minutes);
+    host.dataset.inactivitySource = inactivityMode === 'manual' ? 'manual' : policy.method;
+    host.dataset.autoHideInactive = String(autoHideInactive); autoHideInput.checked = autoHideInactive;
+    inactivityModeSelect.value = inactivityMode; inactiveSelect.value = String(manualInactiveMinutes);
+    inactiveLabel.hidden = inactivityMode !== 'manual'; inactiveSelect.disabled = inactivityMode !== 'manual';
+    const effective = formatInactiveMinutes(inactivityMode === 'manual' ? manualInactiveMinutes : policy.minutes);
+    const prefix = autoHideInactive ? '' : '自动收起已关闭。';
+    inactivityHint.textContent = inactivityMode === 'manual' ? `${prefix}手动 · ${effective}未更新后收起。切换自动会保留此手动期限。`
+      : `${prefix}自动 · ${effective}未更新后收起。${policy.method === 'sparse' ? '样本不足，暂用保守期限。'
+        : `依据 ${policy.streamCount} 个方向的 ${policy.sampleCount} 段间隔，约为典型间隔的 6 倍（5 分钟至 30 天）。`}`;
+  }
   function observeReferences(refs, main, isInitial) {
     const now = Date.now(), rules = new Map(branchRules.map(rule => [rule.name, rule])), expired = new Set();
     for (const [name, sha] of refs) {
@@ -483,11 +614,10 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
   }
   function renderAttention() {
     const items = graph.branchAttention;
-    host.dataset.inactiveDays = String(inactiveDays); host.dataset.deferredCount = String(graph.deferredCount);
-    host.dataset.autoHideInactive = String(autoHideInactive); autoHideInput.checked = autoHideInactive;
-    inactiveSelect.value = String(inactiveDays);
+    host.dataset.deferredCount = String(graph.deferredCount);
+    renderInactivityPolicy();
     attentionSummary.textContent = graph.deferredCount ? '分支管理 · 有已收起项' : '分支管理';
-    const signature = JSON.stringify([items, inactiveDays, autoHideInactive, graph.attentionApplied]);
+    const signature = JSON.stringify([items, inactivityMode, graph.inactivityPolicy.minutes, autoHideInactive, graph.attentionApplied]);
     if (signature === attentionSignature) return;
     attentionSignature = signature;
     const focused = document.activeElement, previousRow = focused?.closest?.('.flow-attention-row');
@@ -500,7 +630,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
       const caption = element(document, 'div', 'flow-attention-caption');
       const name = element(document, 'span', 'flow-attention-name', item.name); name.title = item.name;
       const status = element(document, 'span', 'flow-attention-state', item.status === 'pinned' ? '始终关注'
-        : item.status === 'snooze' ? '暂不关注' : item.status === 'inactive' ? `头提交超过 ${inactiveDays} 天`
+        : item.status === 'snooze' ? '暂不关注' : item.status === 'inactive' ? `闲置已达 ${formatInactiveMinutes(graph.inactivityPolicy.minutes)}`
           : item.status === 'unknown' ? '历史或日期未知 · 保留' : '自动关注');
       if (!graph.attentionApplied && ['snooze', 'inactive'].includes(item.status)) status.textContent += ' · 聚焦时生效';
       if (item.status === 'inactive') status.title = '本页面尚未观察到新的分支头变化；这不是最近推送时间。';
@@ -705,7 +835,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
 
   function draw() {
     if (!payload) return;
-    graph = prepareFlowGraph({ ...payload, selected, compressed, focusActive, autoHideInactive, inactiveDays, branchRules, observedActivity, expanded, maxNodes, integratingHeads: currentIntegrations });
+    graph = prepareFlowGraph({ ...payload, selected, compressed, focusActive, autoHideInactive, inactivityMode, manualInactiveMinutes, inactivityPolicy: cadencePolicy, branchRules, observedActivity, expanded, maxNodes, integratingHeads: currentIntegrations });
     selected = graph.selected;
     world = layoutFlowGraph(graph, { groups: payload.groups || [], byBranch: payload.byBranch || new Map(), laneOrder, arrivals: currentArrivals });
     laneOrder = world.laneOrder;
@@ -820,6 +950,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
       currentArrivals = new Set(arrivalDeadlines.keys());
     }
     payload = { ...next, nodes: nextNodes, refs: next.refs instanceof Map ? next.refs : new Map() };
+    cadencePolicy = estimateInactivity({ ...payload, previous: cadencePolicy });
     const mainArrival = payload.refs.get(payload.main);
     if (currentArrivals.has(mainArrival) && parentsOf(nextNodes.get(mainArrival)).length > 1) {
       const included = traceFlowAncestors([mainArrival], nextNodes).visited;
@@ -831,7 +962,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
     if (typeof next.compressed === 'boolean') compressed = next.compressed;
     if (typeof next.focusActive === 'boolean') focusActive = next.focusActive;
     if (typeof next.autoHideInactive === 'boolean') autoHideInactive = next.autoHideInactive;
-    if (INACTIVE_OPTIONS.includes(next.inactiveDays)) inactiveDays = next.inactiveDays;
+    applyInactivitySettings(next);
     if (Array.isArray(next.branchRules)) branchRules = copyBranchRules(next.branchRules);
     observeReferences(payload.refs, payload.main, next.isInitial);
     previousIds = nextIds; hadData ||= nextIds.size > 0;
@@ -852,31 +983,33 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
     if (typeof next.compressed === 'boolean' && next.compressed !== compressed) { compressed = next.compressed; expanded.clear(); }
     if (typeof next.focusActive === 'boolean') focusActive = next.focusActive;
     if (typeof next.autoHideInactive === 'boolean') autoHideInactive = next.autoHideInactive;
-    if (INACTIVE_OPTIONS.includes(next.inactiveDays)) inactiveDays = next.inactiveDays;
+    applyInactivitySettings(next);
     if (Array.isArray(next.branchRules)) branchRules = copyBranchRules(next.branchRules);
     if (typeof next.yaw === 'number' && Number.isFinite(next.yaw)) yaw = clamp(next.yaw, -65, 65);
     if (typeof next.pitch === 'number' && Number.isFinite(next.pitch)) pitch = clamp(next.pitch, 12, 65);
     if (typeof next.zoom === 'number' && Number.isFinite(next.zoom)) zoom = clamp(next.zoom, 70, 160);
     clearArrivals();
     if (payload) draw();
-    else { host.dataset.mode = mode; host.dataset.compressed = String(compressed); host.dataset.focusActive = String(focusActive); host.dataset.autoHideInactive = String(autoHideInactive); host.dataset.inactiveDays = String(inactiveDays); inactiveSelect.value = String(inactiveDays); compressInput.checked = compressed; focusInput.checked = focusActive; autoHideInput.checked = autoHideInactive; cameraInput.disabled = mode === '2d'; cameraInput.value = String(yaw); zoomInput.value = String(zoom); }
+    else { host.dataset.mode = mode; host.dataset.compressed = String(compressed); host.dataset.focusActive = String(focusActive); renderInactivityPolicy(); compressInput.checked = compressed; focusInput.checked = focusActive; cameraInput.disabled = mode === '2d'; cameraInput.value = String(yaw); zoomInput.value = String(zoom); }
   }
   function reset() {
     window.clearTimeout(motionTimer); window.cancelAnimationFrame(frame); frame = 0;
     payload = graph = world = null; previousIds.clear(); clearArrivals(); expanded.clear(); laneOrder.clear(); hadData = false; selected = '';
-    branchRules = []; observedActivity.clear(); observedRefs.clear(); hasRefBaseline = false; attentionSignature = '';
+    branchRules = []; observedActivity.clear(); observedRefs.clear(); hasRefBaseline = false; attentionSignature = ''; cadencePolicy = null;
     nodeButtons.clear(); edgePaths = []; foldButtons = []; projected.clear();
     overlay.replaceChildren(); edgesLayer.replaceChildren(); boundsLayer.replaceChildren(); plane.replaceChildren(); legend.replaceChildren();
     scene.setAttribute('aria-label', '开发汇合图，等待连接仓库');
     counts.textContent = '等待加载提交'; archive.textContent = ''; focusStatus.textContent = ''; event.textContent = ''; event.classList.remove('visible'); moreButton.hidden = true;
     attentionList.replaceChildren(); attentionSummary.textContent = '分支管理'; attentionDetails.open = false; host.dataset.deferredCount = '0';
+    renderInactivityPolicy();
     empty.hidden = false; empty.querySelector('strong').textContent = '等待提交生长'; empty.querySelector('span').textContent = '连接仓库后，分支与汇合会沿真实关系出现。';
     hint.textContent = '拖动旋转 · 点击节点查看提交 · 点击省略号展开历史';
   }
   compressInput.onchange = () => { compressed = compressInput.checked; expanded.clear(); clearArrivals(); draw(); };
   focusInput.onchange = () => { focusActive = focusInput.checked; clearArrivals(); draw(); };
   autoHideInput.onchange = () => { autoHideInactive = autoHideInput.checked; clearArrivals(); draw(); };
-  inactiveSelect.onchange = () => { const value = Number(inactiveSelect.value); if (INACTIVE_OPTIONS.includes(value)) inactiveDays = value; clearArrivals(); draw(); };
+  inactivityModeSelect.onchange = () => { if (['auto', 'manual'].includes(inactivityModeSelect.value)) inactivityMode = inactivityModeSelect.value; clearArrivals(); draw(); };
+  inactiveSelect.onchange = () => { const value = Number(inactiveSelect.value); if (MANUAL_INACTIVE_MINUTES.includes(value)) manualInactiveMinutes = value; clearArrivals(); draw(); };
   cameraInput.oninput = () => { yaw = Number(cameraInput.value); scheduleProjection(); notify(); };
   zoomInput.oninput = () => { zoom = Number(zoomInput.value); scheduleProjection(); notify(); };
   fitButton.onclick = () => { yaw = -18; pitch = 34; zoom = 100; scheduleProjection(); notify(); };
@@ -899,6 +1032,8 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
   stage.addEventListener('pointerup', pointerUp); stage.addEventListener('pointercancel', pointerUp);
   const resizeObserver = typeof window.ResizeObserver === 'function' ? new window.ResizeObserver(scheduleProjection) : null;
   resizeObserver?.observe(stage);
-  return { update, setView, reset, getSettings: () => ({ mode, compressed, focusActive, autoHideInactive, inactiveDays, branchRules: copyBranchRules(branchRules), yaw, pitch, zoom }), getState: viewState,
+  return { update, setView, reset, getSettings: () => ({ mode, compressed, focusActive, autoHideInactive, inactivityMode, manualInactiveMinutes, branchRules: copyBranchRules(branchRules), yaw, pitch, zoom }), getState: viewState,
     destroy() { reset(); disposed = true; resizeObserver?.disconnect(); stage.removeEventListener('pointerdown', pointerDown); stage.removeEventListener('pointermove', pointerMove); stage.removeEventListener('pointerup', pointerUp); stage.removeEventListener('pointercancel', pointerUp); host.replaceChildren(); } };
 }
+import { MANUAL_INACTIVE_MINUTES, DEFAULT_MANUAL_INACTIVE_MINUTES } from './config.js';
+

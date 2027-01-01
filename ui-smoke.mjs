@@ -1548,6 +1548,10 @@ try {
       });
       await isolated.page.getByRole('button', { name: `打开仓库 ${repo}`, exact: true }).click();
       await isolated.page.waitForFunction(() => window.__fixtureDecryptBlocked);
+      // The pending connection dialog is modal. Cancel it through its visible
+      // close action before using the header lock, as a user must do.
+      await isolated.page.locator('#closeAuth').click();
+      await isolated.page.locator('#authDialog').waitFor({ state: 'hidden' });
       await isolated.page.locator('#lock').click();
       const beforeRelease = isolated.api.requests.length;
       await isolated.page.evaluate(() => window.__releaseFixtureDecrypt());

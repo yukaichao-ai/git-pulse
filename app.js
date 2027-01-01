@@ -28,7 +28,7 @@ function freshState() {
     initial: false, hydrated: false, failed: new Set(), failedAt: new Map(), expanded: new Set(['main']), arrivals: new Set(),
     failureCount: 0, nextAllowedAt: 0, minPoll: 0, authConnecting: false, historyTrimmed: false, graphSignature: '', graphHint: '',
     clusters: null, clusterKey: '',
-    cache: null, coordinator: null, snapshotVersion: 0, cacheLoaded: false, cacheNotice: '',
+    cache: null, coordinator: null, snapshotVersion: 0, cacheLoaded: false, cacheSaved: false, cacheNotice: '',
     idleRounds: 0, rate: {}, metadataETag: '', isPrivate: true, accessVerified: false,
     pendingHistory: 0, manualAfter: 0, controlTimer: null, lastError: null,
     sharedPending: false,
@@ -214,6 +214,7 @@ function adoptSnapshot(snapshot, { initial = false } = {}) {
   state.historyTrimmed ||= Boolean(snapshot.historyTrimmed);
   state.hydrated = true;
   state.cacheLoaded = true;
+  state.cacheSaved = Boolean(state.cache?.persistent);
   state.pendingHistory = [...new Set(state.refs.values())].filter(sha => !state.nodes.has(sha)).length;
   state.clusterKey = ''; state.graphSignature = '';
   trimHistory();
@@ -222,10 +223,11 @@ function adoptSnapshot(snapshot, { initial = false } = {}) {
 async function persistSnapshot(id) {
   assertSession(id);
   const snapshot = cacheSnapshot();
-  await state.cache?.save(snapshot);
+  const saved = await state.cache?.save(snapshot);
   assertSession(id);
   state.snapshotVersion = snapshot.updatedAt;
-  state.cacheNotice = '';
+  state.cacheSaved = Boolean(saved && state.cache?.persistent);
+  state.cacheNotice = saved ? '' : '本轮历史未保存 · 当前页面继续同步';
   return snapshot;
 }
 async function acceptSharedSnapshot(id) {
@@ -244,7 +246,7 @@ function renderSyncPolicy() {
   if (!label) return;
   if (!state.client) { label.textContent = '空闲时自动降低请求频率'; return; }
   const interval = pollInterval();
-  const storage = state.cache?.persistent ? '本地历史缓存' : '当前页面缓存';
+  const storage = state.cacheSaved && state.cache?.persistent ? '本地历史缓存' : '当前页面缓存';
   label.textContent = state.cacheNotice || (navigator.onLine === false ? `${storage} · 离线，等待网络恢复`
     : `${storage} · ${state.paused ? '监控暂停' : `当前约 ${interval >= 60000 ? Math.round(interval / 60000) + ' 分钟' : Math.round(interval / 1000) + ' 秒'}检查`}${state.pendingHistory ? ' · 分批补取历史' : ''}`);
 }
@@ -792,6 +794,7 @@ async function clearHistoryCache() {
   const id = state.session;
   await state.cache.clear();
   if (id !== state.session) return;
+  state.cacheSaved = false;
   state.cacheNotice = '历史缓存已清除 · 当前视图保留 · 下次同步重新保存';
   renderControls();
 }
@@ -949,6 +952,7 @@ $('more').onclick = more;
 if ($('pause')) $('pause').onclick = togglePause;
 $('interval').onchange = () => {
   state.idleRounds = 0;
+  if (state.client && !state.authConnecting) connectionsUI?.saveCurrentSettings(currentSettings());
   renderControls();
   if (state.client && !state.busy) schedule();
 };

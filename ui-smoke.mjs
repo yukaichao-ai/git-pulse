@@ -12,6 +12,7 @@ const out = 'artifacts';
 await mkdir(out, { recursive: true });
 const browser = await chromium.launch({ headless: true });
 const results = [];
+const screenshots = [];
 const errors = [];
 const unexpected = [];
 const secret = 'synthetic-browser-token-for-local-test-only';
@@ -88,6 +89,18 @@ async function check(name, action) {
   console.log(`PASS ${name}`);
 }
 
+async function capture(page, filename, description) {
+  // Fast-forward finite entry transitions before capture. Playwright temporarily
+  // cancels infinite decorative animations, then resumes them after the image.
+  // This prevents screenshots of half-transparent panels without changing the UI
+  // or disabling the live-demo behavior that the next assertion exercises.
+  await page.screenshot({
+    path: `${out}/${filename}`, fullPage: true,
+    animations: 'disabled', caret: 'hide', scale: 'css'
+  });
+  screenshots.push({ file: filename, description, data: 'Synthetic only; no real credentials' });
+}
+
 let page;
 try {
   ({ page } = await fixtureContext());
@@ -97,6 +110,7 @@ try {
     assert.equal(await page.locator('#connection').isVisible(), true);
     assert.equal(apiCount, 0);
     assert.deepEqual(unexpected, []);
+    await capture(page, 'initial-screen.png', 'Disconnected desktop welcome screen');
   });
   await check('Synthetic demo renders a parent-linked graph and node details', async () => {
     await page.locator('#demo').click();
@@ -105,7 +119,12 @@ try {
     assert.ok(await page.locator('.graphsvg path').count() > 10);
     await page.locator('.commitrow').first().click();
     assert.ok((await page.locator('#detail').innerText()).length > 50);
-    await page.screenshot({ path: `${out}/desktop-demo.png`, fullPage: true });
+    await capture(page, 'desktop-demo.png', 'Desktop overview with synthetic parallel workstreams');
+    const mergeSha = await page.locator('.graph-node.is-merge').first().getAttribute('data-sha');
+    assert.match(mergeSha || '', /^[a-f0-9]{40,64}$/i);
+    await page.locator(`.commitrow[data-sha="${mergeSha}"]`).click();
+    assert.match(await page.locator('#detail .eyebrow').innerText(), /MERGE/);
+    await capture(page, 'merge-detail.png', 'Selected synthetic merge with its parent commits');
     assert.equal(apiCount, 0);
   });
   await check('Live demo advances and pause stops further updates', async () => {
@@ -133,6 +152,11 @@ try {
   });
   await check('Browser vault encrypts credentials; server never receives the token', async () => {
     await page.locator('#settings').click();
+    await page.locator('#authDialog').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#repo').inputValue(), '');
+    assert.equal(await page.locator('#token').inputValue(), '');
+    assert.equal(await page.locator('#password').inputValue(), '');
+    await capture(page, 'vault-settings.png', 'Browser-local vault settings with every input empty');
     await page.locator('#repo').fill(repo);
     await page.locator('#token').fill(secret);
     await page.locator('#password').fill(password);
@@ -185,7 +209,9 @@ try {
     }));
     assert.equal(sizes.reduced, true);
     assert.ok(sizes.width <= sizes.viewport + 1, `page horizontally overflows: ${JSON.stringify(sizes)}`);
-    await small.page.screenshot({ path: `${out}/mobile-demo.png`, fullPage: true });
+    assert.equal(await small.page.locator('#lock').isVisible(), true,
+      'mobile users must retain a lock action without deleting saved credentials');
+    await capture(small.page, 'mobile-demo.png', 'Mobile synthetic demo with reduced-motion enabled');
     await small.context.close();
   });
   assert.deepEqual(errors, [], 'uncaught browser errors');
@@ -197,7 +223,7 @@ try {
   process.exitCode = 1;
 } finally {
   await writeFile(`${out}/ui-report.json`, JSON.stringify({
-    results, browser_errors: errors, unexpected_origins: unexpected, api_fixture_requests: apiCount,
+    results, screenshots, browser_errors: errors, unexpected_origins: unexpected, api_fixture_requests: apiCount,
     test_data: 'Synthetic only; no real repository or credential',
     tested_at: new Date().toISOString()
   }, null, 2));

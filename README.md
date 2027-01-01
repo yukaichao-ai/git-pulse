@@ -2,11 +2,65 @@
 
 **看见并行开发，沿着真实提交找到汇合点。**
 
+**在线使用：** [pulse.虞凯朝.cn](https://pulse.xn--w9q392c0zw.cn/) · **免凭据预览：** [pulse.虞凯朝.cn · 动态演示](https://pulse.xn--w9q392c0zw.cn/?demo=1)
+
 Git Pulse 是一个纯静态的 GitHub 仓库监控网页，适合多个开发者或 AI 同时推进同一项目。它把远端分支、提交关系和最近变化放进一个可交互的深色界面：看哪个方向在更新，展开分支，选择节点，再跳回 GitHub 查看原始提交。
 
 监控软件源码可以公开，所观察的工程仍然可以是私有仓库。每个浏览器独立认证，GitHub Token 只在当前浏览器解锁使用；静态服务器不代理 GitHub API，也没有保存工程数据的数据库。
 
-> 0.2.0 提供网页源码、Docker 配置和自动测试。仓库中的工作流只测试，不推送镜像、不发布 Pages、不部署服务器。执行下方部署命令才会创建运行中的服务。
+> 线上实例通过现有 Nginx / OpenResty 提供纯静态网页：只需 7 个运行文件，无需 Node.js、数据库或构建步骤。Docker / Compose 仍作为可选部署方式提供。仓库工作流只测试，不自动推送镜像或部署服务器。
+
+## 界面预览
+
+以下截图均使用**合成演示数据或空白初始状态**，不包含真实私有工程数据。可以直接打开[动态演示](https://pulse.xn--w9q392c0zw.cn/?demo=1)，体验路径流动、节点变化和面板交互。
+
+### 桌面监控台
+
+左侧选择工作流，中间展开提交图谱，右侧查看节点和变化事件。提交点与合并点来自演示数据中的真实父子关系，演示模式在界面中明确标注。
+
+![Git Pulse 桌面监控台，展示合成数据的分支工作流与提交图谱](docs/screenshots/desktop-demo.png)
+
+### 合并节点详情
+
+选择一个合并节点，查看它的 SHA、父提交和引用分支，沿着图中的连线追踪各方向在哪里汇合。
+
+![Git Pulse 合并节点详情，展示合成提交的父节点关系](docs/screenshots/merge-detail.png)
+
+<details>
+<summary>查看已上线网页的浏览器实拍</summary>
+
+`live-desktop.jpg` 是线上 HTTPS 网页的浏览器实拍，画面仍处于合成数据演示模式，不是实际私有仓库记录。
+
+<img src="docs/screenshots/live-desktop.jpg" alt="已上线的 Git Pulse 网页浏览器实拍，处于模拟演示模式" width="1100">
+
+</details>
+
+<details>
+<summary>查看首页与连接引导</summary>
+
+未连接仓库时，可以直接体验动态演示，也可以建立当前浏览器独立的 GitHub 只读连接。
+
+<img src="docs/screenshots/initial-screen.png" alt="Git Pulse 空白首页与连接仓库、动态演示入口" width="1100">
+
+</details>
+
+<details>
+<summary>查看浏览器本地凭据设置</summary>
+
+截图中的仓库、Token 和解锁口令输入框均为空白，没有展示任何凭据。是否保存加密凭据，由当前浏览器中的用户自行选择。
+
+<img src="docs/screenshots/vault-settings.png" alt="Git Pulse 凭据设置对话框，所有凭据输入框为空白" width="640">
+
+</details>
+
+<details>
+<summary>查看手机布局</summary>
+
+小屏幕使用纵向布局，保留工作流、提交图谱和节点详情。以下仍为合成演示数据。
+
+<img src="docs/screenshots/mobile-demo.png" alt="Git Pulse 手机布局中的合成数据演示" width="360">
+
+</details>
 
 ## 界面与交互
 
@@ -17,6 +71,35 @@ Git Pulse 是一个纯静态的 GitHub 仓库监控网页，适合多个开发�
 - **无凭据演示。** 可以先使用明确标为“模拟”的合成提交历史查看界面。演示不包含任何真实项目名称、分支、提交说明或代码。
 - **节点详情。** 查看完整 SHA、作者、时间、父提交与引用分支，并在 GitHub 打开对应提交。
 
+## 静态部署（推荐）
+
+已有 Nginx、OpenResty 或可管理静态站点的面板时，直接创建一个独立站点即可。网页没有服务端应用进程，不需要安装 Node.js、运行 npm 构建或准备数据库。
+
+只将下面 **7 个运行文件**复制到站点根目录：
+
+```text
+index.html
+style.css
+app.js
+core.js
+api.js
+motion.js
+favicon.svg
+```
+
+其余源代码、文档、测试、截图和配置文件不需要放进站点根目录。不要上传 Token、解锁口令或其他凭据文件。
+
+配置时完成以下几项：
+
+1. 绑定自己的独立域名，默认文档设为 `index.html`，启用可信 HTTPS 与证书自动续期。
+2. 正确提供 JavaScript、CSS 与 SVG 的 MIME 类型；资源不存在时返回 404，不把所有路径都重写成首页。
+3. 将仓库 `nginx.conf` 中的 CSP、`nosniff`、禁止嵌入、无 Referer、`no-store` 等响应头应用到这个站点。该文件本身是容器用的完整 Nginx 配置，**不要直接覆盖现有服务器的全局配置**。
+4. 站点只接受 GET / HEAD，其他方法返回 405；配置 `GET /healthz` 返回 200 和 `ok`，便于上线检查。
+
+当前[线上实例](https://pulse.xn--w9q392c0zw.cn/)已完成域名解析、有效 HTTPS 与自动续期设置，并核对了 7 个运行文件的哈希；健康检查返回 200，POST 返回 405，CSP 响应正常。服务器只提供静态文件，浏览器自行连接 GitHub API。
+
+更新时先备份旧版的 7 个文件，再完整替换为同一提交的文件集，避免 HTML 和 JavaScript 混用不同版本。检查页面、资源与健康端点后完成更新；需要回滚时恢复整套旧文件。
+
 ## 本地预览
 
 安装 Python 3 后，在仓库目录执行：
@@ -25,13 +108,13 @@ Git Pulse 是一个纯静态的 GitHub 仓库监控网页，适合多个开发�
 python3 -m http.server 8080 --bind 127.0.0.1
 ```
 
-打开 [http://localhost:8080](http://localhost:8080)。本地预览用于查看界面和交互；生产部署使用下方 Nginx 容器，它额外提供 CSP、只读方法限制与健康检查。
+打开 [http://localhost:8080](http://localhost:8080)。本地预览用于查看界面和交互；生产环境可直接使用上方的 Nginx / OpenResty 静态站点，或选择下方容器方式。Python 预览服务器不会自动应用生产响应头、方法限制或健康检查配置。
 
 不要通过双击 `index.html` 的 `file://` 地址运行；JavaScript 模块和浏览器加密需要正常的网页来源。
 
-## Docker 部署
+## Docker 部署（可选）
 
-需要已安装 Docker Engine 和 Compose V2。网页运行时不需要 Node.js、npm 或数据库。
+如果希望独立运行 Web 服务，可使用本仓库保留的 Docker 配置；已有静态站点时无需再启动容器。此方式需要 Docker Engine 和 Compose V2，网页运行时仍不需要 Node.js、npm 或数据库。
 
 ### 本机，或已有 HTTPS 反向代理
 
@@ -129,7 +212,7 @@ npm run check
 npm test
 ```
 
-在已启动的 Web 容器上验证响应头、资源和错误响应：
+在已启动、采用本项目响应策略的静态站点或 Web 容器上验证响应头、资源和错误响应（命令名沿用 `test:container`）：
 
 ```bash
 npm run test:container

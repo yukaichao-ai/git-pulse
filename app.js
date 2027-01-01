@@ -685,7 +685,7 @@ function demo() {
   demoStep = 0;
   demoHeads.clear();
   $('repoTitle').textContent = 'demo / engineering-board';
-  $('subtitle').textContent = '模拟演示 · 四路并行工作流 · 不代表任何真实仓库或模型状态';
+  $('subtitle').textContent = '模拟演示 · 并行工作流 · 不代表任何真实仓库或模型状态';
   status('模拟演示 · 自动更新', 'warn');
   let main = demoNode('建立硬件工程基线', [], 95, '模拟 · 集成工作流');
   let storageBase = main;

@@ -288,6 +288,20 @@ try {
     assert.ok(sceneSize.top < sceneSize.viewportHeight * .5, `the current work graph begins below the useful viewport: ${JSON.stringify(sceneSize)}`);
     assert.equal(await page.locator('#flowViewport .flow-node.is-head:not(.is-main-head)').count(), 5,
       'the initial demo must show parallel development immediately, including the storage branch');
+    const frontierLabels = await page.locator('#flowViewport').evaluate(element => {
+      const heads = [...element.querySelectorAll('.flow-node.is-head')];
+      return heads.map(head => {
+        const label = head.querySelector('.flow-node-label'), box = label?.getBoundingClientRect();
+        return { visible: Boolean(label && !label.hidden && box.width && box.height),
+          coversOtherHead: box ? heads.some(other => {
+            if (other === head) return false;
+            const dot = other.querySelector('.flow-node-dot').getBoundingClientRect();
+            return box.left < dot.right && box.right > dot.left && box.top < dot.bottom && box.bottom > dot.top;
+          }) : false };
+      });
+    });
+    assert.equal(frontierLabels.every(label => label.visible && !label.coversOtherHead), true,
+      'every current branch must keep a readable name without covering another branch head');
     const focusedCount = await page.locator('#flowViewport .flow-node').count();
     await assertNoFlowCounts(page);
     await capture(page, 'flow-focus-demo.png', 'Default wide current-development view with synthetic parallel work, no count badges, and the inspector closed');

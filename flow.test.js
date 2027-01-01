@@ -495,3 +495,16 @@ test('transient integration keeps only proven newly merged bridges and releases 
   assert.equal(notMerged.focusReason, 'active');
   assert.equal(notMerged.integratingHeads.size, 0, 'non-ancestors cannot be promoted to an integration');
 });
+
+
+test('an arriving merge keeps its preceding main head throughout the integration transition', () => {
+  const nodes = map({ root: node([]), previous: node(['root']), side: node(['previous']), merged: node(['previous', 'side']) });
+  const refs = map({ main: 'merged', work: 'side' });
+  const during = prepareFlowGraph({ nodes, refs, focusActive: true, integratingHeads: new Set(['side']) });
+  assert.equal(during.integrationBase, 'previous');
+  assert.ok(during.visible.has('previous'));
+  for (const parent of ['previous', 'side']) assert.ok(during.edges.some(edge => edge.from === 'merged' && edge.to === parent && !edge.focusHidden));
+  const after = prepareFlowGraph({ nodes, refs, focusActive: true });
+  assert.deepEqual([...after.visible], ['merged']);
+  assert.equal(after.integrationBase, '');
+});

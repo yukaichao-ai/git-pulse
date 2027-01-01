@@ -153,8 +153,10 @@ export function prepareFlowGraph({ nodes = new Map(), refs = new Map(), main = '
     for (const parent of parentsOf(nodes.get(sha))) allChildren.get(parent)?.add(sha);
   }
   const integrations = new Set([...asSet(integratingHeads)].filter(sha => allIncluded.has(sha) && mainTrace.visited.has(sha) && sha !== mainHead));
+  const mainParents = parentsOf(nodes.get(mainHead));
+  const integrationBase = integrations.size && mainParents.length > 1 && allIncluded.has(mainParents[0]) ? mainParents[0] : '';
   const focus = activeHistoryScope({ nodes, included: allIncluded, children: allChildren,
-    mainHead, mainIncluded: mainTrace.visited, activeHeads: new Set([...activeHeads, ...integrations]), focusActive, filterHeads });
+    mainHead, mainIncluded: mainTrace.visited, activeHeads: new Set([...activeHeads, ...integrations, ...(integrationBase ? [integrationBase] : [])]), focusActive, filterHeads });
   if (integrations.size && focus.focusApplied) focus.focusReason = 'integrating';
   if (focus.focusReason === 'integrated' && deferredBranches.length) focus.focusReason = 'deferred';
   const included = focus.included;
@@ -176,7 +178,7 @@ export function prepareFlowGraph({ nodes = new Map(), refs = new Map(), main = '
   const retained = new Set();
   for (const sha of included) {
     const parents = compressionParents(sha);
-    if (!compressed || sha === selected || expandedSet.has(sha) || effectiveHeads.has(sha) || integrations.has(sha)
+    if (!compressed || sha === selected || expandedSet.has(sha) || effectiveHeads.has(sha) || integrations.has(sha) || sha === integrationBase
       || parents.length !== 1 || children.get(sha).size !== 1
       || parents.some(parent => !included.has(parent))) retained.add(sha);
   }
@@ -216,7 +218,7 @@ export function prepareFlowGraph({ nodes = new Map(), refs = new Map(), main = '
     hiddenCount: included.size - retained.size, omittedCount: retained.size - visible.size,
     compressed, selected, focusActive, focusApplied: focus.focusApplied, focusHidden: focus.focusHidden,
     focusHiddenCount: focus.focusHidden.size, focusConnections: focus.focusConnections,
-    focusReason: focus.focusReason, activeHeads, integratingHeads: integrations, inactiveDays: attentionDays, autoHideInactive, branchAttention: attention,
+    focusReason: focus.focusReason, activeHeads, integratingHeads: integrations, integrationBase, inactiveDays: attentionDays, autoHideInactive, branchAttention: attention,
     deferredBranches, deferredCount: deferredBranches.length, attentionApplied };
 }
 
@@ -633,8 +635,8 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
         plane.append(svg(document, 'path', { d: `M ${a.x} ${a.y} L ${b.x} ${b.y}` }));
       }
     }
-    // Place frontier labels around their own nodes before hiding any label.
-    // The hit targets stay full size even when old dots recede into history.
+    // Reserve both labels and node hit areas. A current branch must not lose
+    // its name just because another frontier label happens to be nearby.
     const labelBounds = [];
     const labelPriority = sha => sha === graph.mainHead ? 4 : sha === selected ? 3 : currentArrivals.has(sha) ? 2 : 1;
     for (const [sha, button] of [...nodeButtons].sort(([a], [b]) => labelPriority(b) - labelPriority(a))) {
@@ -643,18 +645,32 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
       label.hidden = false;
       const p = projected.get(sha), width = label.offsetWidth || 150, height = label.offsetHeight || 50;
       const preferred = world.positions.get(sha).y > 0 ? 'below' : 'above';
-      const candidates = [preferred, preferred === 'above' ? 'below' : 'above', 'right', 'left'];
-      let placed = false;
-      for (const side of candidates) {
-        const left = side === 'right' ? p.x + 25 : side === 'left' ? p.x - 25 - width : p.x - width / 2;
-        const top = side === 'above' ? p.y - 18 - height : side === 'below' ? p.y + 18 : p.y - height / 2;
-        const box = { left, right: left + width, top, bottom: top + height };
-        const overlaps = labelBounds.some(other => !(box.right + 8 < other.left || box.left - 8 > other.right || box.bottom + 6 < other.top || box.top - 6 > other.bottom));
-        const outside = box.left < 8 || box.right > projectionBounds.width - 8 || box.top < 8 || box.bottom > projectionBounds.height - 8;
-        if (!overlaps && !outside) { button.dataset.labelSide = side; labelBounds.push(box); placed = true; break; }
+      const sides = [preferred, preferred === 'above' ? 'below' : 'above', 'right', 'left'];
+      let placed = null;
+      for (const extra of [0, 30, 60, 90]) {
+        for (const side of sides) {
+          const gap = 23 + extra;
+          const left = side === 'right' ? p.x + gap : side === 'left' ? p.x - gap - width : p.x - width / 2;
+          const top = side === 'above' ? p.y - gap - height : side === 'below' ? p.y + gap : p.y - height / 2;
+          const box = { left, right: left + width, top, bottom: top + height, extra };
+          const overlaps = labelBounds.some(other => !(box.right + 8 < other.left || box.left - 8 > other.right || box.bottom + 7 < other.top || box.top - 7 > other.bottom));
+          const coversNode = [...projected].some(([other, point]) => other !== sha && point.x + 14 > box.left && point.x - 14 < box.right && point.y + 14 > box.top && point.y - 14 < box.bottom);
+          const outside = box.left < 8 || box.right > projectionBounds.width - 8 || box.top < 8 || box.bottom > projectionBounds.height - 8;
+          if (!overlaps && !coversNode && !outside) { placed = box; break; }
+        }
+        if (placed) break;
       }
       label.hidden = !placed && sha !== selected && sha !== graph.mainHead;
-      if (!placed) button.dataset.labelSide = 'above';
+      if (!placed) placed = { left: clamp(p.x - width / 2, 8, projectionBounds.width - width - 8), top: Math.max(8, p.y - height - 25), right: p.x + width / 2, bottom: p.y - 25, extra: 0 };
+      if (!label.hidden) {
+        labelBounds.push(placed);
+        label.style.left = `${placed.left - p.x + button.offsetWidth / 2}px`;
+        label.style.top = `${placed.top - p.y + button.offsetHeight / 2}px`;
+        label.style.bottom = 'auto'; label.style.right = 'auto'; label.style.transform = 'none';
+        if (placed.extra) boundsLayer.append(svg(document, 'path', { class: 'flow-label-guide',
+          d: `M ${p.x} ${p.y} L ${clamp(p.x, placed.left, placed.right)} ${clamp(p.y, placed.top, placed.bottom)}`,
+          stroke: world.colors.get(sha) || FALLBACK_COLOR }));
+      }
     }
   }
 
@@ -766,7 +782,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
     const nextIds = new Set(nextNodes.keys());
     const arrivals = asSet(next.arrivals);
     const now = motionNow();
-    const previousActive = new Set(graph?.activeHeads || []);
+    const previousActive = new Set(graph?.activeHeads || []), previousMainHead = graph?.mainHead;
     if (next.isInitial || !isMotionAllowed()) clearArrivals();
     else {
       pruneArrivals(nextIds, now);
@@ -782,6 +798,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
       currentIntegrations = new Set([...currentIntegrations, ...previousActive].filter(sha => included.has(sha)));
     }
     selected = next.selected || '';
+    if (currentArrivals.has(mainArrival) && selected === previousMainHead) selected = mainArrival;
     if (next.mode === '2d' || next.mode === '3d') mode = next.mode;
     if (typeof next.compressed === 'boolean') compressed = next.compressed;
     if (typeof next.focusActive === 'boolean') focusActive = next.focusActive;
@@ -838,6 +855,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
   moreButton.onclick = () => { maxNodes = Math.min(2000, maxNodes + 300); clearArrivals(); draw(); };
   let drag = null;
   const pointerDown = e => {
+    viewOptions.open = false; attentionDetails.open = false;
     if (mode !== '3d' || e.button !== 0 || e.target.closest('button,input,label')) return;
     drag = { x: e.clientX, y: e.clientY, yaw, pitch, id: e.pointerId };
     stage.setPointerCapture?.(e.pointerId); stage.classList.add('is-dragging');

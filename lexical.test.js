@@ -205,3 +205,58 @@ test('hundreds of synthetic branch iterations remain vocabulary groups', () => {
     assert.equal(group(result, `agent/d1-${topic}`).branches.length, 55);
   }
 });
+
+test('demo-style shared namespaces do not merge the four development directions', () => {
+  const nodes = new Map(), refs = new Map();
+  let sequence = 1;
+  const add = (message, parents = []) => {
+    const id = sha(sequence++);
+    nodes.set(id, { sha: id, parents, message });
+    return id;
+  };
+  let main = add('建立硬件工程基线');
+  const topics = ['cam', 'disp', 'eth', 'power'];
+  const titles = ['相机接口布线检查点', '显示链路逃线与偏置', '以太网接口长度约束', '电源去耦布局与回流'];
+  for (let round = 1; round <= 5; round++) {
+    const heads = topics.map((topic, index) => {
+      let head = main;
+      for (let step = 1; step <= 3; step++) head = add(`${topic.toUpperCase()} · ${titles[index]} · ${step}/3`, [head]);
+      refs.set(`demo/r${round}-${topic}`, head);
+      return head;
+    });
+    main = add(`R${round} · 合并摄像头与显示工作流`, [main, heads[0], heads[1]]);
+    main = add(`R${round} · 合并网络与电源工作流`, [main, heads[2], heads[3]]);
+  }
+  refs.set('main', main);
+  refs.set('demo/storage', add('MEM · 存储接口独立评审分支', [main]));
+  const result = clusterBranches({ refs, nodes, main: 'main' });
+  const directions = topics.map(topic => group(result, `demo/r1-${topic}`));
+  assert.equal(new Set(directions.map(item => item.id)).size, 4);
+  assert.equal(new Set(directions.map(item => item.color)).size, 4);
+  for (const [index, topic] of topics.entries()) {
+    assert.equal(directions[index].branches.length, 5);
+    assert.match(directions[index].label.toLowerCase(), new RegExp(topic));
+    for (let round = 2; round <= 5; round++) assert.equal(result.byBranch.get(`demo/r${round}-${topic}`), directions[index].id);
+  }
+  assert.equal(result.groups.some(item => item.keywords.includes('demo')), false);
+  assert.equal(result.byBranch.get('main'), 'main');
+  assert.equal(directions.some(item => item.id === result.byBranch.get('demo/storage')), false);
+});
+
+test('arbitrary shared project names are suppressed without a topic dictionary', () => {
+  const items = [];
+  for (let round = 1; round <= 3; round++) {
+    for (const topic of ['billing', 'search', 'storage']) items.push([`harbor/r${round}-${topic}`, `harbor ${topic} component revision ${round}`]);
+  }
+  const result = clusterBranches(fixture(items));
+  assert.equal(result.stats.inferredGroups, 3);
+  for (const topic of ['billing', 'search', 'storage']) assert.equal(group(result, `harbor/r1-${topic}`).branches.length, 3);
+  assert.equal(result.groups.some(item => item.keywords.includes('harbor')), false);
+});
+
+test('a single shared direction survives when no recurring subtopic distinguishes it', () => {
+  const result = clusterBranches(fixture(['login', 'profile', 'navigation', 'settings'].map(name => [`frontend/${name}`, ''])));
+  assert.equal(result.stats.inferredGroups, 1);
+  assert.equal(group(result, 'frontend/login').branches.length, 4);
+  assert.match(group(result, 'frontend/login').label, /frontend/);
+});

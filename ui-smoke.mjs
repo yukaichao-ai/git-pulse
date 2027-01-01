@@ -580,6 +580,12 @@ try {
       const profiles = await savedProfiles(shared.page);
       assert.equal(profiles.length, 2);
       assert.ok(profiles.every(profile => profile.credentialId === credentials[0].id));
+      await shared.page.locator('#savedConnections').screenshot({
+        path: `${out}/repository-cards.png`, animations: 'disabled', caret: 'hide', scale: 'css'
+      });
+      screenshots.push({ file: 'repository-cards.png',
+        description: 'Two synthetic repository cards sharing one browser-local Token credential',
+        data: 'Synthetic only; no real credentials' });
     } finally {
       await shared.context.close();
     }

@@ -110,6 +110,21 @@ function sampleSubjects(sha, nodes, mainHistory, heads) {
   return samples;
 }
 
+function suppressSharedNamespace(documents) {
+  const frequency = new Map();
+  for (const doc of documents) for (const word of doc.nameWeights.keys()) frequency.set(word, (frequency.get(word) || 0) + 1);
+  // A repository-wide prefix cannot distinguish recurring subtopics. Keep
+  // common words when there is no recurring alternative: they may describe
+  // the repository's sole direction, rather than a redundant namespace.
+  if (![...frequency.values()].some(count => count > 1 && count < documents.length)) return;
+  const shared = [...frequency].filter(([, count]) => count === documents.length).map(([word]) => word);
+  for (const doc of documents) {
+    for (const word of shared) { doc.nameWeights.delete(word); doc.subjectWeights.delete(word); }
+    const first = doc.nameWeights.keys().next().value;
+    if (first) doc.nameWeights.set(first, 1.6);
+  }
+}
+
 function normalizedVector(weights, idf, exponent = 1) {
   const vector = new Map();
   let squared = 0;
@@ -282,6 +297,7 @@ export function clusterBranches({ refs = new Map(), nodes = new Map(), main = 'm
     }
     return { ...doc, nameWeights, subjectWeights };
   });
+  suppressSharedNamespace(documents);
   const signature = displayHash(JSON.stringify([main, limit, [...stop].sort(compareText), branches, documents.map(doc => [doc.name, [...doc.nameWeights], [...doc.subjectWeights]])]));
   if (previous?.signature === signature && previous.byBranch instanceof Map && Array.isArray(previous.groups)) return previous;
   const frequency = new Map();

@@ -588,6 +588,28 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
     if (disposed || !graph || !world || !graph.visible.size) return;
     camera();
     projected = new Map([...world.positions].map(([sha, point]) => [sha, project(point)]));
+    if (projectionBounds.width < 650) {
+      // A narrow camera can project several separate lanes onto the same tap
+      // target. Spread nearby frontier heads vertically; real edges below use
+      // these same adjusted coordinates, so their topology never changes.
+      const frontier = [...new Set([...graph.effectiveHeads, ...graph.integratingHeads])]
+        .filter(sha => projected.has(sha)).map(sha => ({ sha, point: projected.get(sha) }))
+        .sort((a, b) => a.point.x - b.point.x || a.sha.localeCompare(b.sha));
+      const bands = [];
+      for (const item of frontier) {
+        const band = bands.at(-1);
+        if (band && item.point.x - band[0].point.x < 66) band.push(item);
+        else bands.push([item]);
+      }
+      for (const band of bands) {
+        if (band.length < 2) continue;
+        band.sort((a, b) => a.point.y - b.point.y || a.sha.localeCompare(b.sha));
+        const gap = Math.min(52, (projectionBounds.height - 120) / (band.length - 1));
+        const span = gap * (band.length - 1), center = band.reduce((sum, item) => sum + item.point.y, 0) / band.length;
+        const start = clamp(center - span / 2, 60, projectionBounds.height - 60 - span);
+        band.forEach((item, index) => { item.point.y = start + gap * index; });
+      }
+    }
     host.dataset.mode = mode; host.dataset.yaw = String(yaw); host.dataset.zoom = String(zoom);
     cameraInput.disabled = mode === '2d';
     cameraInput.value = String(yaw); zoomInput.value = String(zoom);

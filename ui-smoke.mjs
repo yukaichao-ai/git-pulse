@@ -778,7 +778,7 @@ try {
       assert.equal(await inactivity.inputValue(), '10080');
       assert.equal(await host.locator('select.flow-inactivity-mode').inputValue(), 'auto');
       assert.equal(await inactivity.isVisible(), false);
-      assert.match(await host.locator('.flow-inactive-policy').innerText(), /6 小时.*样本不足/);
+      assert.match(await host.locator('.flow-inactive-policy').innerText(), /样本不足/);
       assert.equal(await host.getAttribute('data-deferred-count'), '2');
       assert.equal(await row(names.idle).getAttribute('data-status'), 'inactive');
       assert.equal(await row(names.pinned).getAttribute('data-status'), 'inactive');

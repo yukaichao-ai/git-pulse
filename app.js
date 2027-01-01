@@ -76,7 +76,7 @@ function openAuth() {
   (getVault() ? $('password') : $('repo')).focus();
 }
 
-function reset({ invalidateAuth = true } = {}) {
+function reset({ invalidateAuth = true, clearCredentials = true } = {}) {
   state.controller?.abort();
   clearTimeout(state.timer);
   clearTimeout(state.demoTimer);
@@ -86,7 +86,7 @@ function reset({ invalidateAuth = true } = {}) {
     authEpoch++;
     authControls(false);
   }
-  clearAuthFields();
+  if (clearCredentials) clearAuthFields();
   $('branchSearch').value = '';
   $('repoTitle').textContent = '让每一条分支，都清晰可见';
   $('subtitle').textContent = '真实 Git 提交拓扑 · 并行工作流 · 浏览器独立认证';
@@ -227,7 +227,9 @@ async function connect(repo, token, save, password, authId) {
   save = Boolean(save && token);
   if (save && password.length < 12) throw new Error('解锁口令至少 12 个字符');
   if (authId !== authEpoch) throw abortError();
-  reset({ invalidateAuth: false });
+  // Keep the form available for a failed connection retry. Never restore a
+  // captured credential later: closing or locking must clear it permanently.
+  reset({ invalidateAuth: false, clearCredentials: false });
   const id = state.session;
   state.repo = decodeURIComponent(safeRepo);
   state.token = token;
@@ -264,7 +266,7 @@ async function connect(repo, token, save, password, authId) {
     render();
     await sync(id);
   } catch (error) {
-    if (id === state.session) reset({ invalidateAuth: false });
+    if (id === state.session) reset({ invalidateAuth: false, clearCredentials: false });
     throw error;
   }
 }

@@ -85,6 +85,31 @@ test('anonymous public reads have no Authorization header', async () => {
   assert.equal((await client.request()).data.private, false);
 });
 
+test('404 errors identify the failed operation without disclosing request credentials or API bodies', async () => {
+  const token = 'synthetic-token-must-not-appear-in-errors';
+  const upstreamDetail = 'synthetic-private-upstream-detail';
+  const cases = [
+    ['', 'repository', /Repository access.*Public repositories/],
+    ['/branches?per_page=100&page=1', 'branches', /无法读取分支.*Repository access.*Contents: Read-only/],
+    [`/commits?sha=${sha(1)}&per_page=35`, 'history', /无法读取提交历史.*Repository access.*Contents: Read-only/],
+  ];
+  for (const [path, scope, expected] of cases) {
+    const client = createGitHubClient({ repo: 'fixture/observatory', token, fetchImpl: async () =>
+      jsonResponse({ message: upstreamDetail }, { status: 404, headers: { 'x-private-detail': upstreamDetail } }) });
+    await assert.rejects(client.request(path), error => {
+      assert.equal(error.http, 404);
+      assert.equal(error.scope, scope);
+      assert.match(error.message, expected);
+      const diagnostic = error.message + JSON.stringify(error);
+      assert.equal(diagnostic.includes(token), false);
+      assert.equal(diagnostic.includes(upstreamDetail), false);
+      assert.equal(diagnostic.includes('fixture/observatory'), false);
+      assert.equal(diagnostic.includes(path || 'https://api.github.com'), false);
+      return true;
+    });
+  }
+});
+
 test('lock during JSON decoding rejects stale data', async () => {
   let current = true;
   let release;

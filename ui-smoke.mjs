@@ -34,6 +34,7 @@ const commits = [
 ];
 async function fixtureContext(options = {}) {
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, ...options });
+  const api = { repositoryStatus: 200, branchesStatus: 200, beforeRepository: null, afterRepository: null };
   await context.route('**/*', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -58,9 +59,13 @@ async function fixtureContext(options = {}) {
     assert.equal(request.headers().authorization, `Bearer ${secret}`);
     apiCount++;
     let data;
+    let status = 200;
     if (url.pathname === `/repos/${repo}`) {
+      if (api.beforeRepository) await api.beforeRepository();
+      status = api.repositoryStatus;
       data = { full_name: repo, default_branch: 'main', private: true };
     } else if (url.pathname === `/repos/${repo}/branches`) {
+      status = api.branchesStatus;
       data = [{ name: 'main', commit: { sha: sha(5) } },
         { name: 'model-a/cam', commit: { sha: sha(4) } },
         { name: 'model-b/disp', commit: { sha: sha(3) } }];
@@ -70,7 +75,11 @@ async function fixtureContext(options = {}) {
       data = commits.find(n => url.pathname.endsWith(n.sha));
     }
     if (!data) return route.fulfill({ status: 404, headers, body: '{"message":"Fixture not found"}' });
-    return route.fulfill({ status: 200, headers, body: JSON.stringify(data) });
+    try {
+      await route.fulfill({ status, headers, body: JSON.stringify(status === 200 ? data : { message: 'Not Found' }) });
+    } finally {
+      if (url.pathname === `/repos/${repo}`) api.afterRepository?.();
+    }
   });
   const page = await context.newPage();
   page.on('pageerror', e => errors.push(e.message));
@@ -80,7 +89,7 @@ async function fixtureContext(options = {}) {
     }
   });
   page.on('dialog', dialog => dialog.accept());
-  return { context, page };
+  return { context, page, api };
 }
 async function check(name, action) {
   const started = Date.now();
@@ -197,6 +206,107 @@ try {
     await page.locator('#forget').click();
     assert.equal(await page.evaluate(() => localStorage.getItem('git-pulse-vault-v1')), null);
     assert.equal(await page.locator('.commitrow').count(), 0);
+  });
+  await check('Connection 404s explain access, retain retry fields, and preserve an existing vault', async () => {
+    const retry = await fixtureContext();
+    try {
+      await retry.page.goto(base, { waitUntil: 'networkidle' });
+      await retry.page.locator('#settings').click();
+      await retry.page.locator('#repo').fill(repo);
+      await retry.page.locator('#token').fill(secret);
+      await retry.page.locator('#password').fill(password);
+      await retry.page.locator('#remember').check();
+      const submit = retry.page.locator('#authForm button[type=submit]');
+      retry.api.repositoryStatus = 404;
+      await submit.click();
+      await retry.page.waitForFunction(() => document.getElementById('authError').textContent.includes('Public repositories'));
+      assert.equal(await retry.page.locator('#token').inputValue(), secret);
+      assert.equal(await retry.page.locator('#password').inputValue(), password);
+      assert.equal(await retry.page.evaluate(() => localStorage.getItem('git-pulse-vault-v1')), null);
+      assert.equal(await retry.page.locator('.commitrow').count(), 0);
+
+      // The same input can retry after repository access is fixed; a separate
+      // Contents failure must identify the branch-reading stage.
+      retry.api.repositoryStatus = 200;
+      retry.api.branchesStatus = 404;
+      await submit.click();
+      await retry.page.waitForFunction(() => document.getElementById('authError').textContent.includes('无法读取分支'));
+      assert.match(await retry.page.locator('#authError').innerText(), /Contents: Read-only/);
+      assert.equal(await retry.page.locator('#token').inputValue(), secret);
+      assert.equal(await retry.page.locator('#password').inputValue(), password);
+      assert.equal(await retry.page.evaluate(() => localStorage.getItem('git-pulse-vault-v1')), null);
+
+      retry.api.branchesStatus = 200;
+      await submit.click();
+      await retry.page.locator('#authDialog').waitFor({ state: 'hidden' });
+      await retry.page.waitForFunction(() => document.getElementById('commits').textContent === '5');
+      assert.equal(await retry.page.locator('#token').inputValue(), '');
+      assert.equal(await retry.page.locator('#password').inputValue(), '');
+      const savedVault = await retry.page.evaluate(() => localStorage.getItem('git-pulse-vault-v1'));
+      assert.ok(savedVault && !savedVault.includes(secret) && !savedVault.includes(password));
+
+      // A failed replacement must neither overwrite a working vault nor keep
+      // the previous private graph visible after the attempted switch.
+      await retry.page.locator('#settings').click();
+      await retry.page.locator('#token').fill(secret);
+      await retry.page.locator('#password').fill('different-synthetic-vault-password');
+      retry.api.repositoryStatus = 404;
+      await submit.click();
+      await retry.page.waitForFunction(() => document.getElementById('authError').textContent.includes('Public repositories'));
+      assert.equal(await retry.page.evaluate(() => localStorage.getItem('git-pulse-vault-v1')), savedVault);
+      assert.equal(await retry.page.locator('.commitrow').count(), 0);
+      await retry.page.locator('#closeAuth').click();
+      await retry.page.waitForFunction(() => document.getElementById('token').value === '' && document.getElementById('password').value === '');
+      await retry.page.locator('#settings').click();
+      assert.equal(await retry.page.locator('#token').inputValue(), '');
+      assert.equal(await retry.page.locator('#password').inputValue(), '');
+      retry.api.repositoryStatus = 200;
+      await retry.page.locator('#password').fill(password);
+      await retry.page.locator('#unlock').click();
+      await retry.page.locator('#authDialog').waitFor({ state: 'hidden' });
+      await retry.page.waitForFunction(() => document.getElementById('commits').textContent === '5');
+    } finally {
+      await retry.context.close();
+    }
+  });
+  await check('Closing a pending connection prevents late credentials, data, or vault restoration', async () => {
+    const pending = await fixtureContext();
+    let release;
+    let finished;
+    const responseGate = new Promise(resolve => { release = resolve; });
+    const responseFinished = new Promise(resolve => { finished = resolve; });
+    pending.api.beforeRepository = () => responseGate;
+    pending.api.afterRepository = finished;
+    try {
+      await pending.page.goto(base, { waitUntil: 'networkidle' });
+      await pending.page.locator('#settings').click();
+      await pending.page.locator('#repo').fill(repo);
+      await pending.page.locator('#token').fill(secret);
+      await pending.page.locator('#password').fill(password);
+      const requested = pending.page.waitForRequest(request => request.method() === 'GET' && new URL(request.url()).pathname === `/repos/${repo}`);
+      await pending.page.locator('#authForm button[type=submit]').click();
+      await requested;
+      await pending.page.locator('#closeAuth').click();
+      await pending.page.waitForFunction(() => !document.getElementById('authDialog').open && document.getElementById('token').value === '' && document.getElementById('password').value === '');
+      release();
+      let timer;
+      try {
+        await Promise.race([responseFinished, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Late fixture response did not settle')), 10000);
+        })]);
+      } finally { clearTimeout(timer); }
+      assert.equal(await pending.page.locator('#token').inputValue(), '');
+      assert.equal(await pending.page.locator('#password').inputValue(), '');
+      assert.equal(await pending.page.locator('#authError').innerText(), '');
+      assert.equal(await pending.page.locator('.commitrow').count(), 0);
+      assert.equal(await pending.page.evaluate(() => localStorage.getItem('git-pulse-vault-v1')), null);
+      await pending.page.locator('#settings').click();
+      assert.equal(await pending.page.locator('#token').inputValue(), '');
+      assert.equal(await pending.page.locator('#password').inputValue(), '');
+    } finally {
+      release();
+      await pending.context.close();
+    }
   });
   await check('Mobile and reduced-motion layouts remain usable', async () => {
     const small = await fixtureContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });

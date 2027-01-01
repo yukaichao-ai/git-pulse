@@ -73,7 +73,7 @@
     <label>本地解锁口令 <input id="password" type="password" autocomplete="off" placeholder="保存凭据时至少 12 个字符"></label>
     <label class="check"><input id="remember" type="checkbox" checked> 加密保存于当前浏览器</label>
     <div class="auth-privacy"><svg class="icon"><use href="#i-shield"/></svg><p>凭据仅在当前浏览器加密保存。解锁后直连 GitHub，网页服务器不接收 Token。请通过可信 HTTPS 或 localhost 使用。</p></div>
-    <p class="token-link"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">创建只读 Token ↗</a><span>仅授权指定仓库，Contents: Read-only</span></p>
+    <p class="token-link"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">创建只读 Token ↗</a><span>仓库范围需包含目标仓库；另设 Contents: Read-only 并保存</span></p>
     <p id="authError" class="error" role="alert"></p><div class="dialogactions"><button type="button" id="forget" class="text-button">删除本地凭据</button><button type="button" id="unlock" hidden>解锁已保存凭据</button><button class="primary" type="submit">连接仓库<svg class="icon"><use href="#i-arrow"/></svg></button></div>
   </form></dialog>
   <div id="motionToast" class="motion-toast" role="status" aria-live="polite"></div>

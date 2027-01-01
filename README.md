@@ -176,7 +176,7 @@ docker compose up -d --wait
 
 ## 浏览器独立认证
 
-1. 在 [GitHub 的 fine-grained PAT 页面](https://github.com/settings/personal-access-tokens/new) 创建 Token，只选择需要观察的仓库，并设置 **Contents: Read-only**；Metadata 读取权限由 GitHub 必要授权提供。无需给网页写入权限。
+1. 在 [GitHub 的 fine-grained PAT 页面](https://github.com/settings/personal-access-tokens/new) 创建 Token。**Repository access（仓库范围）**选择需要观察的仓库；若确实需要观察账号下所有仓库，可选 **All repositories**。然后在 **Repository permissions（仓库权限）**单独添加 **Contents: Read-only**；Metadata 读取权限由 GitHub 必要授权提供。创建或修改后保存，并回到 Token 详情页确认已生效。无需给网页写入权限。
 2. 在网页中输入 `owner/repository` 和 Token。若要在当前浏览器保存，设置至少 12 个字符的本地解锁口令。
 3. 本地凭据库使用 WebCrypto：PBKDF2-SHA256、随机 salt、随机 IV 和 AES-256-GCM。浏览器的 localStorage 只保存密文，解锁口令不保存。
 4. 刷新或锁定后需要重新解锁。取消“保存”则只在本次页面内存中使用；不同设备、浏览器、配置文件、站点来源互不共享登录状态。
@@ -184,6 +184,23 @@ docker compose up -d --wait
 Token 通过 HTTPS `Authorization` 请求头直接发往 GitHub。网页服务器只收到静态资源请求；不应将 Token 放进 URL、环境变量、Docker build args 或仓库文件。
 
 **解锁口令忘记后没有服务器恢复渠道。** 删除本地凭据，重新输入 GitHub Token 即可建立新的本地凭据库。删除按钮删除浏览器中的密文，不承诺设备存储介质层面的安全擦除。Token 的撤销与权限修改仍在 GitHub 中完成。
+
+### 连接时提示仓库不可见
+
+GitHub 网页已经登录，不代表粘贴到 Git Pulse 的 Token 已获得相同权限。连接私有仓库时，核对 **这枚 Token 已保存的配置**：
+
+| 检查项 | 应有设置 |
+| --- | --- |
+| Resource owner | 目标仓库所属账号或组织 |
+| Repository access | `Only select repositories` 中包含目标仓库，或按需选择 `All repositories` |
+| Repository permissions | `Contents: Read-only`，以及 GitHub 必需的 Metadata 读取权限 |
+| 保存结果 | 创建时提交生成；修改已有 Token 后点击 `Update`，再检查详情页 |
+
+`Public repositories` 只覆盖公开仓库。**选择全部仓库与添加 Contents 读取权限是两个独立步骤**，只完成其中一项不能保证读到私有仓库的分支和提交。
+
+如果错误出现在读取仓库信息阶段，请核对 `owner/repository`、Resource owner 和仓库授权范围；如果提示“无法读取分支”，优先检查 Contents 权限。Token 无效或过期会显示独立提示。连接失败后可以保留输入重试；连接成功、关闭连接窗口或锁定时清空敏感输入。
+
+调试时可以取消“加密保存于当前浏览器”，仅在当前页面使用 Token，无需创建本地解锁口令。截图和反馈只需包含错误文字，勿包含 Token 或口令。
 
 ### 站点信任与 HTTPS
 

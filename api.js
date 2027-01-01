@@ -1,6 +1,11 @@
 import { validRepo } from './core.js';
 
 const API_ROOT = 'https://api.github.com/repos/';
+const NOT_FOUND = {
+  repository: '仓库不可见：请核对 owner/repository，并在 Token 的 Repository access 中选择该仓库；Public repositories 不包含私有仓库',
+  branches: '无法读取分支：请确认 Token 的 Repository access 包含该仓库，并设置 Contents: Read-only',
+  history: '无法读取提交历史：提交可能已被移除；请核对 Token 的 Repository access 和 Contents: Read-only',
+};
 
 export class GitHubError extends Error {
   constructor(message, details = {}) {
@@ -61,6 +66,8 @@ export function createGitHubClient({ repo, token = '', signal, isCurrent = () =>
     async request(path = '', etag) {
       guard();
       if (path !== '' && !/^\/(?:branches|commits)(?:\?|$)/.test(path)) throw new Error('不支持的只读请求');
+      // Report only the operation category, never the URL, headers or API body.
+      const scope = path === '' ? 'repository' : path.startsWith('/branches') ? 'branches' : 'history';
       if (blockedUntil > now()) throw new GitHubError('GitHub 配额恢复前暂停请求', { ...lastRate, http: 429, rateLimited: true, retryAt: blockedUntil });
       const headers = { Accept: 'application/vnd.github+json' };
       if (token) headers.Authorization = 'Bearer ' + token;
@@ -92,12 +99,12 @@ export function createGitHubClient({ repo, token = '', signal, isCurrent = () =>
           guard();
           const rateLimited = response.status === 429 || (response.status === 403 && (rate.remaining === 0 || rate.retryAt > now() || secondaryLimit));
           const message = response.status === 401 ? 'Token 无效或已过期，请重新连接'
-            : response.status === 404 ? '仓库不可见，请核对仓库名称与 Token 的仓库授权'
+            : response.status === 404 ? NOT_FOUND[scope]
             : rateLimited ? 'GitHub 暂时限流，已暂停并等待配额恢复'
             : response.status === 403 ? '读取权限不足，请核对 Contents: Read-only'
             : response.status === 409 ? '仓库尚无提交'
             : `GitHub 暂时不可用（HTTP ${response.status}）`;
-          const error = new GitHubError(message, { http: response.status, rateLimited, ...rate });
+          const error = new GitHubError(message, { http: response.status, scope, rateLimited, ...rate });
           if (rateLimited) blockedUntil = now() + retryDelay(error, { now: now() });
           throw error;
         }

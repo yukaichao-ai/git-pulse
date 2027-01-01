@@ -1,0 +1,20 @@
+{
+    admin off
+    persist_config off
+    http_port 8080
+    https_port 8443
+    auto_https disable_redirects
+}
+
+http://{$GIT_PULSE_DOMAIN}:8080 {
+    redir https://{$GIT_PULSE_DOMAIN}{uri} permanent
+}
+
+{$GIT_PULSE_DOMAIN} {
+    encode zstd gzip
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        -Server
+    }
+    reverse_proxy web:8080
+}

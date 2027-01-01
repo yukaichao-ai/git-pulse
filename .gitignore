@@ -1,0 +1,17 @@
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.token
+*credentials*.json
+node_modules/
+.DS_Store
+Thumbs.db
+coverage/
+test-results/
+playwright-report/
+*.log
+artifacts/
+.local/

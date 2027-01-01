@@ -1,0 +1,34 @@
+# Optional overlay. Requires a real domain and public TCP ports 80/443.
+services:
+  caddy:
+    image: git-pulse-caddy:0.2.0
+    build:
+      context: .
+      dockerfile: Dockerfile.caddy
+    environment:
+      GIT_PULSE_DOMAIN: ${GIT_PULSE_DOMAIN:?Set GIT_PULSE_DOMAIN to your own public domain}
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    pids_limit: 128
+    mem_limit: 256m
+    ports:
+      - "80:8080"
+      - "443:8443"
+      - "443:8443/udp"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+
+volumes:
+  caddy_data:
+  caddy_config:

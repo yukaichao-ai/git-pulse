@@ -1,0 +1,91 @@
+name: Test source and Docker
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Check JavaScript and run unit tests
+        run: |
+          npm run check
+          npm test
+
+  container:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Validate both Compose configurations
+        env:
+          GIT_PULSE_DOMAIN: example.com
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.yaml -f compose.https.yaml config --quiet
+      - name: Build the test image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          pull: true
+          push: false
+          tags: git-pulse:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Start a temporary hardened test container
+        run: |
+          docker run --detach --name git-pulse-ci \
+            --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --publish 127.0.0.1:8080:8080 git-pulse:ci
+      - name: Verify real HTTP responses
+        run: npm run test:container
+      - name: Install the isolated browser test runner
+        run: |
+          npm install --no-save --package-lock=false --ignore-scripts playwright@1.66.1
+          npx playwright install --with-deps chromium
+      - name: Exercise the UI under the container CSP
+        env:
+          PULSE_BASE_URL: http://127.0.0.1:8080
+        run: npm run test:ui
+      - name: Save synthetic UI test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: git-pulse-ui-evidence
+          path: artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Show container logs
+        if: failure()
+        run: docker logs git-pulse-ci
+      - name: Remove the test container
+        if: always()
+        run: docker rm --force git-pulse-ci || true

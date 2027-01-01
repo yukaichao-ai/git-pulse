@@ -1,0 +1,13 @@
+# Explicit public build allowlist. Never send tokens, snapshots or tests.
+**
+!Dockerfile
+!Dockerfile.caddy
+!nginx.conf
+!Caddyfile
+!index.html
+!style.css
+!app.js
+!core.js
+!api.js
+!motion.js
+!favicon.svg

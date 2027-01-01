@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0d16">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://api.github.com; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="description" content="Git Pulse：让并行工作清晰汇合。浏览器独立认证，实时查看 Git 分支、提交与合并图谱。">
+  <title>Git Pulse · 让并行工作清晰汇合</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="motion.js"></script>
+  <script type="module" src="app.js"></script>
+</head>
+<body data-mode="disconnected">
+  <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-branch" viewBox="0 0 24 24"><path d="M6 8v8m0-5c0 0 12 1 12-7v0"/><circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="4" r="3"/></symbol>
+    <symbol id="i-commit" viewBox="0 0 24 24"><path d="M2 12h5m10 0h5"/><circle cx="12" cy="12" r="5"/></symbol>
+    <symbol id="i-merge" viewBox="0 0 24 24"><path d="M6 8v9m0-6c0 0 12 1 12-7"/><circle cx="6" cy="5" r="3"/><circle cx="6" cy="20" r="2"/><circle cx="18" cy="4" r="3"/></symbol>
+    <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h4l3-7 5 14 3-7h5"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M5.5 7a8 8 0 0 1 13-1L20 9M4 15l1.5 3a8 8 0 0 0 13-1"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5L12 3Z"/></symbol>
+    <symbol id="i-maximize" viewBox="0 0 24 24"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m3 8 9-5 9 5-9 5-9-5Zm0 5 9 5 9-5M3 18l9 5 9-5"/></symbol>
+  </svg>
+  <div class="ambient" aria-hidden="true"><div class="ambient-violet"></div><div class="ambient-teal"></div></div>
+  <header class="app-header">
+    <a class="brand" href="./" aria-label="Git Pulse 首页"><span class="mark"><svg class="icon"><use href="#i-branch"/></svg></span><span>git<span class="brand-light">pulse</span><span class="brand-version">OBSERVATORY</span></span></a>
+    <div class="header-context"><span>工作空间</span><span class="context-slash">/</span><strong>仓库动态</strong></div>
+    <div class="header-right"><span id="connection" class="status"><i></i> 未连接</span><div class="header-separator"></div><button id="motionToggle" class="icon-button motion-control" title="关闭动效" aria-label="关闭动效" aria-pressed="true"><svg class="icon"><use href="#i-spark"/></svg></button><button id="refresh" class="icon-button refresh-button" disabled title="立即刷新" aria-label="立即刷新"><svg class="icon"><use href="#i-refresh"/></svg></button><button id="lock" class="icon-button" disabled title="锁定并清除当前会话" aria-label="锁定并清除当前会话"><svg class="icon"><use href="#i-lock"/></svg></button><button id="settings" class="primary header-connect">连接仓库</button></div>
+  </header>
+  <main>
+    <section class="intro"><div><div class="eyebrow"><span class="eyebrow-line"></span> YOUR PROJECT, IN MOTION</div><h1 id="repoTitle">工程协同态势</h1><p id="subtitle">真实 Git 提交拓扑 · 远端分支监控 · 浏览器独立认证</p></div><div class="clock"><div><svg class="icon"><use href="#i-clock"/></svg><span id="updated">等待连接</span></div><small id="quota">API —</small></div></section>
+    <section class="stats" aria-label="仓库概览">
+      <article class="metric metric-violet"><div class="metric-top"><label for="branches">远端分支</label><svg class="icon"><use href="#i-branch"/></svg></div><strong id="branches">—</strong><small><span class="metric-dot"></span>远端引用总量</small><div class="metric-decoration" aria-hidden="true"></div></article>
+      <article class="metric metric-blue"><div class="metric-top"><label for="commits">已加载提交</label><svg class="icon"><use href="#i-commit"/></svg></div><strong id="commits">—</strong><small>去重后的提交节点</small><div class="metric-decoration" aria-hidden="true"></div></article>
+      <article class="metric metric-mint"><div class="metric-top"><label for="merges">合并节点</label><svg class="icon"><use href="#i-merge"/></svg></div><strong id="merges">—</strong><small>父提交数量 ≥ 2</small><div class="metric-decoration" aria-hidden="true"></div></article>
+      <article class="metric metric-amber"><div class="metric-top"><label for="recent">近 1 小时提交</label><svg class="icon"><use href="#i-pulse"/></svg></div><strong id="recent">—</strong><small>仅统计已加载节点</small><div class="metric-decoration" aria-hidden="true"></div></article>
+      <article class="metric metric-pink"><div class="metric-top"><label for="changes">本轮变更分支</label><svg class="icon"><use href="#i-layers"/></svg></div><strong id="changes">—</strong><small>新增 / 更新 / 删除</small><div class="metric-decoration" aria-hidden="true"></div></article>
+    </section>
+    <section class="workspace" aria-label="分支与提交工作区">
+      <aside class="panel sidebar"><div class="panelhead"><div><div class="section-overline">WORKSTREAMS</div><h2>分支工作流</h2></div><span class="section-symbol"><svg class="icon"><use href="#i-branch"/></svg></span></div><div class="filter"><svg class="icon"><use href="#i-search"/></svg><input id="branchSearch" placeholder="搜索分支…" aria-label="搜索分支" autocomplete="off"><span class="search-key" aria-hidden="true">/</span></div><div class="branch-scroll"><div id="groups"></div><div class="branch-placeholder"><div class="branch-ghost" aria-hidden="true"><span></span><span></span><span></span></div><p>每一条工作流<br>都有清晰的轨迹</p><small>连接后按功能自动分组</small></div></div><div class="sidefoot"><svg class="icon"><use href="#i-shield"/></svg><span>分支数量不代表模型数量<br>仅显示 GitHub 已收到的提交</span></div></aside>
+      <section class="panel graphpanel">
+        <div class="panelhead graphhead"><div><div class="section-overline">COMMIT GRAPH</div><h2>提交图谱 <span class="tiny" id="graphCount">0</span></h2></div><div class="controls"><span id="demoBadge" class="demo-badge" hidden>模拟演示</span><button id="pause" class="quiet-button" disabled title="暂停自动监控">暂停</button><button id="all" class="quiet-button" disabled>全部方向</button><button id="more" class="quiet-button" disabled>更多历史</button><button id="fullscreen" class="icon-button" aria-label="全屏查看提交图谱" title="全屏查看"><svg class="icon"><use href="#i-maximize"/></svg></button></div></div>
+        <div class="graph-meta"><p id="graphHint">等待授权 · 时间从上到下</p><div class="legend" aria-label="图例"><span><i class="l-normal"></i>提交</span><span><i class="l-merge"></i>合并</span><span><i class="l-head"></i>分支头</span><span class="boundary-legend"><i class="l-boundary"></i>历史边界</span></div></div>
+        <div id="graphViewport" class="graphview">
+          <div id="empty" class="empty">
+            <div class="hero-network" aria-hidden="true"><svg viewBox="0 0 640 205" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="hero-fade" x1="20" y1="0" x2="620" y2="0" gradientUnits="userSpaceOnUse"><stop stop-color="#8b77ef" stop-opacity="0"/><stop offset=".25" stop-color="#8b77ef" stop-opacity=".6"/><stop offset=".5" stop-color="#ada0ff"/><stop offset=".75" stop-color="#7d73bb" stop-opacity=".6"/><stop offset="1" stop-color="#7d73bb" stop-opacity="0"/></linearGradient></defs><path class="hero-track" d="M20 104H620" stroke="url(#hero-fade)"/><path class="hero-track" d="M30 43H160C208 43 207 104 257 104H620" stroke="#7862cc" stroke-opacity=".38"/><path class="hero-track" d="M30 164H140C200 164 196 104 257 104H620" stroke="#4bbeb3" stroke-opacity=".32"/><path class="hero-track" d="M320 104H359C419 104 414 43 473 43H610" stroke="#7294da" stroke-opacity=".34"/><path class="hero-track" d="M320 104H380C432 104 437 164 490 164H610" stroke="#b887c9" stroke-opacity=".32"/><path class="hero-flow hero-flow-1" d="M30 43H160C208 43 207 104 257 104H620" stroke="#a992ff" pathLength="100"/><path class="hero-flow hero-flow-2" d="M30 164H140C200 164 196 104 257 104H620" stroke="#77dfce" pathLength="100"/><path class="hero-flow hero-flow-3" d="M20 104H359C419 104 414 43 473 43H610" stroke="#a1bcff" pathLength="100"/><circle cx="114" cy="43" r="5" fill="#11131f" stroke="#8c75dc" stroke-width="2"/><circle cx="103" cy="164" r="5" fill="#11131f" stroke="#58bbae" stroke-width="2"/><circle cx="485" cy="43" r="5" fill="#11131f" stroke="#7d9bcf" stroke-width="2"/><circle cx="510" cy="164" r="5" fill="#11131f" stroke="#ae87c9" stroke-width="2"/><circle class="hero-core-aura" cx="320" cy="104" r="42" fill="#8c73ff" fill-opacity=".055"/><circle cx="320" cy="104" r="30" fill="#18182d" stroke="#51416c"/><circle cx="320" cy="104" r="23" fill="#242038"/><path d="M313 98v12m0-7c0 0 14 1 14-8" stroke="#c3afff" stroke-width="2"/><circle cx="313" cy="94" r="3" stroke="#c3afff" stroke-width="2"/><circle cx="313" cy="114" r="3" stroke="#c3afff" stroke-width="2"/><circle cx="327" cy="92" r="3" stroke="#c3afff" stroke-width="2"/><circle class="hero-spark" cx="202" cy="104" r="3" fill="#b8a2ff"/><circle class="hero-spark hero-spark-late" cx="435" cy="104" r="3" fill="#b8a2ff"/></svg></div>
+            <span class="empty-kicker">A CLEARER VIEW OF WHAT'S NEXT</span><h3>让并行工作，清晰汇合。</h3><p>从第一次提交，到每一次合并。<br>在同一张图里，看见所有工作流的进展。</p><div class="empty-actions"><button id="emptyConnect" class="primary">连接 GitHub 仓库<svg class="icon"><use href="#i-arrow"/></svg></button><button id="demo" class="demo-button"><svg class="icon"><use href="#i-play"/></svg>体验动态演示</button></div><div class="empty-features"><span><svg class="icon"><use href="#i-branch"/></svg>真实提交关系</span><span><svg class="icon"><use href="#i-refresh"/></svg>持续自动同步</span><span><svg class="icon"><use href="#i-lock"/></svg>本地独立认证</span></div><small class="demo-disclosure">演示使用合成数据，真实仓库需独立授权。</small>
+          </div><div id="graph" hidden></div>
+        </div>
+        <div class="graph-statusbar"><span><i class="subtle-dot"></i><span id="graphModeLabel">READY TO CONNECT</span></span><span>按父提交关系，还原分支轨迹</span></div>
+      </section>
+      <aside class="panel details"><div class="panelhead"><div><div class="section-overline">INSPECTOR</div><h2>节点详情</h2></div><svg class="icon"><use href="#i-code"/></svg></div><div id="detail" class="detailbody"><p class="muted">尚未选择提交。</p></div><div class="panelhead eventshead"><div><div class="section-overline">ACTIVITY</div><h2>远端变动</h2></div><span class="activity-orbit" aria-hidden="true"></span></div><div class="event-context">本次浏览器会话</div><div id="events" class="events"><p class="muted">暂无变更记录。</p></div></aside>
+    </section>
+    <footer><span class="footer-privacy"><svg class="icon"><use href="#i-shield"/></svg>只读连接<span class="footer-dot">·</span>凭据留在浏览器<span class="footer-dot">·</span>无跟踪</span><span class="footer-refresh">同步间隔 <select id="interval" aria-label="轮询间隔"><option value="15">15 秒</option><option value="30">30 秒</option><option value="60">60 秒</option></select><span class="background-note">后台页面可能被浏览器限速</span></span></footer>
+  </main>
+  <dialog id="authDialog" aria-labelledby="authTitle"><form id="authForm">
+    <div class="dialogtitle"><div><div class="vault-icon"><svg class="icon"><use href="#i-lock"/></svg></div><div class="eyebrow">YOUR BROWSER. YOUR CREDENTIALS.</div><h2 id="authTitle">连接你的工作空间</h2><p>一个浏览器，一份独立的安全连接。</p></div><button id="closeAuth" type="button" class="icon-button" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    <div id="savedNote" class="notice" hidden>此浏览器已保存加密凭据。输入本地口令，解锁后即可继续。</div>
+    <label>GitHub 仓库 <input id="repo" placeholder="owner/repository" autocomplete="off" spellcheck="false"></label>
+    <label>Fine-grained Token <span class="field-note">私有仓库必填 · 公开仓库可留空</span><input id="token" type="password" autocomplete="off" placeholder="粘贴只读 GitHub Token" spellcheck="false"></label>
+    <label>本地解锁口令 <input id="password" type="password" autocomplete="off" placeholder="保存凭据时至少 12 个字符"></label>
+    <label class="check"><input id="remember" type="checkbox" checked> 加密保存于当前浏览器</label>
+    <div class="auth-privacy"><svg class="icon"><use href="#i-shield"/></svg><p>凭据仅在当前浏览器加密保存。解锁后直连 GitHub，网页服务器不接收 Token。请通过可信 HTTPS 或 localhost 使用。</p></div>
+    <p class="token-link"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">创建只读 Token ↗</a><span>仅授权指定仓库，Contents: Read-only</span></p>
+    <p id="authError" class="error" role="alert"></p><div class="dialogactions"><button type="button" id="forget" class="text-button">删除本地凭据</button><button type="button" id="unlock" hidden>解锁已保存凭据</button><button class="primary" type="submit">连接仓库<svg class="icon"><use href="#i-arrow"/></svg></button></div>
+  </form></dialog>
+  <div id="motionToast" class="motion-toast" role="status" aria-live="polite"></div>
+</body>
+</html>

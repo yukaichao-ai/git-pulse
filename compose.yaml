@@ -1,0 +1,29 @@
+name: git-pulse
+
+services:
+  web:
+    image: ${GIT_PULSE_IMAGE:-git-pulse:0.2.0}
+    build:
+      context: .
+      args:
+        NGINX_IMAGE: ${NGINX_IMAGE:-ghcr.io/nginx/nginx-unprivileged:stable-alpine}
+    restart: unless-stopped
+    user: "101:101"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m,mode=1777
+    pids_limit: 64
+    mem_limit: 128m
+    stop_grace_period: 10s
+    ports:
+      - "127.0.0.1:${GIT_PULSE_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "2", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      start_period: 5s
+      retries: 3

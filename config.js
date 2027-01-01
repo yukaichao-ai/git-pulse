@@ -3,6 +3,7 @@ import { validRepo } from './core.js';
 export const CONFIG_APP = 'git-pulse';
 export const CONFIG_VERSION = 1;
 export const MAX_CONFIG_BYTES = 128 * 1024;
+export const VIEW_PREFERENCES_KEY = 'git-pulse-display-preferences-v1';
 const encoder = new TextEncoder();
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
@@ -39,7 +40,7 @@ export function defaultSettings() {
   return {
     view: '3d', interval: 15,
     clustering: { maxGroups: 10, stopWords: [] },
-    flow: { compressed: true, yaw: -18, pitch: 34, zoom: 100 },
+    flow: { compressed: true, focusActive: true, autoHideInactive: true, inactiveDays: 7, branchRules: [], yaw: -18, pitch: 34, zoom: 100 },
   };
 }
 
@@ -62,18 +63,54 @@ export function validateSettings(input = {}) {
     if (!word || word.length > 80) fail('停用词列表无效');
     if (!seen.has(word)) { seen.add(word); stopWords.push(word); }
   }
-  const flow = own(input, 'flow') ? record(input.flow, ['compressed', 'yaw', 'pitch', 'zoom'], '汇合图设置格式无效') : {};
+  const flow = own(input, 'flow') ? record(input.flow, ['compressed', 'focusActive', 'autoHideInactive', 'inactiveDays', 'branchRules', 'yaw', 'pitch', 'zoom'], '汇合图设置格式无效') : {};
   const compressed = own(flow, 'compressed') ? flow.compressed : defaults.flow.compressed;
   if (typeof compressed !== 'boolean') fail('自动压缩设置无效');
+  const focusActive = own(flow, 'focusActive') ? flow.focusActive : defaults.flow.focusActive;
+  if (typeof focusActive !== 'boolean') fail('当前开发聚焦设置无效');
+  const autoHideInactive = own(flow, 'autoHideInactive') ? flow.autoHideInactive : defaults.flow.autoHideInactive;
+  if (typeof autoHideInactive !== 'boolean') fail('闲置分支收起开关无效');
+  const inactiveDays = own(flow, 'inactiveDays') ? flow.inactiveDays : defaults.flow.inactiveDays;
+  if (![0, 1, 3, 7, 14, 30].includes(inactiveDays)) fail('闲置分支收起时间无效');
+  const rules = own(flow, 'branchRules') ? flow.branchRules : [];
+  if (!Array.isArray(rules) || rules.length > 500) fail('分支关注规则无效');
+  const branchRules = [], branchNames = new Set();
+  for (const rule of rules) {
+    record(rule, ['name', 'mode', 'sha'], '分支关注规则无效');
+    if (typeof rule.name !== 'string' || !rule.name || rule.name.length > 512 || /[\s\u0000-\u001f\u007f]/u.test(rule.name) || branchNames.has(rule.name)) fail('分支关注规则无效');
+    branchNames.add(rule.name);
+    if (rule.mode === 'pin') {
+      if (own(rule, 'sha')) fail('固定关注规则无效');
+      branchRules.push({ name: rule.name, mode: 'pin' });
+    } else if (rule.mode === 'snooze') {
+      if (typeof rule.sha !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(rule.sha)) fail('暂不关注规则无效');
+      branchRules.push({ name: rule.name, mode: 'snooze', sha: rule.sha.toLowerCase() });
+    } else fail('分支关注方式无效');
+  }
   return {
     view, interval, clustering: { maxGroups, stopWords },
     flow: {
       compressed,
+      focusActive,
+      autoHideInactive,
+      inactiveDays,
+      branchRules,
       yaw: own(flow, 'yaw') ? numeric(flow.yaw, -65, 65, '旋转角度超出范围') : defaults.flow.yaw,
       pitch: own(flow, 'pitch') ? numeric(flow.pitch, 12, 65, '俯仰角度超出范围') : defaults.flow.pitch,
       zoom: own(flow, 'zoom') ? numeric(flow.zoom, 70, 160, '缩放比例超出范围') : defaults.flow.zoom,
     },
   };
+}
+
+/** Only non-repository display preferences may be reused in an anonymous view. */
+export function validateDisplayPreferences(input) {
+  const keys = ['compressed', 'focusActive', 'autoHideInactive', 'inactiveDays'];
+  record(input, ['version', ...keys], '显示偏好格式无效');
+  if (input.version !== 1) fail('显示偏好版本无效');
+  const flow = {};
+  for (const key of keys) if (own(input, key)) flow[key] = input[key];
+  const normalized = validateSettings({ flow }).flow;
+  return { version: 1, ...Object.fromEntries(keys.map(key => [key, normalized[key]])) };
 }
 
 function base64Size(value) {

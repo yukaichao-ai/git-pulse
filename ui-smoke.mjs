@@ -18,6 +18,7 @@ const unexpected = [];
 const secret = 'synthetic-browser-token-for-local-test-only';
 const password = 'synthetic-vault-password-2027';
 const repo = 'fixture/observatory';
+const displayPreferenceKey = 'git-pulse-display-preferences-v1';
 let apiCount = 0;
 const sha = n => String(n).repeat(40);
 const node = (n, parents, message) => ({
@@ -32,6 +33,41 @@ const commits = [
   node(2, [1], 'Synthetic shared base'),
   node(1, [], 'Synthetic root')
 ];
+
+function configureAttentionFixture(api) {
+  const names = {
+    active: 'feature/current-payments',
+    idle: 'legacy/archived-prototype',
+    snoozed: 'feature/current-reports',
+    pinned: 'legacy/retained-ledger',
+  };
+  const datedNode = (n, parents, message, daysAgo = 0) => {
+    const commit = node(n, parents, message);
+    const date = new Date(Date.now() - daysAgo * 86400000).toISOString();
+    commit.commit.author.date = date;
+    commit.commit.committer.date = date;
+    return commit;
+  };
+  api.branches = [
+    { name: 'main', commit: { sha: sha(4) } },
+    { name: names.active, commit: { sha: sha(5) } },
+    { name: names.idle, commit: { sha: sha(6) } },
+    { name: names.snoozed, commit: { sha: sha(7) } },
+    { name: names.pinned, commit: { sha: sha(8) } },
+  ];
+  api.commits = [
+    datedNode(8, [2], 'Synthetic retained ledger experiment', 60),
+    datedNode(7, [3], 'Synthetic reporting work in progress'),
+    datedNode(6, [2], 'Synthetic archived prototype', 60),
+    datedNode(5, [3], 'Synthetic current payments work'),
+    datedNode(4, [3], 'Synthetic current mainline'),
+    datedNode(3, [2], 'Synthetic recent branching point', 2),
+    datedNode(2, [1], 'Synthetic earlier shared base', 75),
+    datedNode(1, [], 'Synthetic older root', 90),
+  ];
+  return { names, datedNode };
+}
+
 async function fixtureContext(options = {}) {
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, ...options });
   const api = { repositoryStatus: 200, branchesStatus: 200, beforeRepository: null, afterRepository: null,
@@ -107,6 +143,57 @@ async function showHistory(page) {
   await page.locator('#graphViewport').waitFor({ state: 'visible' });
 }
 
+async function closeFlowPanels(page) {
+  for (const selector of ['details.flow-view-options', 'details.flow-attention']) {
+    const details = page.locator(`#flowViewport ${selector}`);
+    if (await details.evaluate(element => element.open)) await details.locator('summary').click();
+  }
+}
+
+async function openViewOptions(page) {
+  const attention = page.locator('#flowViewport details.flow-attention');
+  if (await attention.evaluate(element => element.open)) await attention.locator('summary').click();
+  const details = page.locator('#flowViewport details.flow-view-options');
+  if (!(await details.evaluate(element => element.open))) await details.locator('summary').click();
+  return details;
+}
+
+async function setFlowCompression(page, checked) {
+  const details = await openViewOptions(page);
+  await details.locator('input[aria-label="自动收拢历史"]').setChecked(checked);
+  await details.locator('summary').click();
+}
+
+async function openBranchAttention(page) {
+  const options = page.locator('#flowViewport details.flow-view-options');
+  if (await options.evaluate(element => element.open)) await options.locator('summary').click();
+  const details = page.locator('#flowViewport details.flow-attention');
+  if (!(await details.evaluate(element => element.open))) {
+    await details.locator('summary.flow-attention-summary').click();
+  }
+  return details;
+}
+
+async function setBranchAttention(page, name, action) {
+  const details = await openBranchAttention(page);
+  await details.locator(`.flow-attention-row[data-branch="${name}"] button[data-action="${action}"]`).click();
+}
+
+async function setAutomaticHiding(page, checked) {
+  const details = await openBranchAttention(page);
+  await details.locator('input[aria-label="收起闲置分支"]').setChecked(checked);
+}
+
+async function assertNoFlowCounts(page) {
+  const visible = await page.locator('#flowViewport .flow-fold, #flowViewport .flow-counts, #flowViewport .flow-archive, #flowViewport .flow-focus-status, #flowViewport .flow-attention-summary').evaluateAll(elements =>
+    elements.filter(element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden')
+      .map(element => element.textContent));
+  for (const text of visible) assert.doesNotMatch(text, /\p{N}/u,
+    'the spatial view must use labels and unobtrusive fold marks instead of visible numeric count badges');
+  assert.equal(await page.locator('#graphCount').isVisible(), false,
+    'the spatial heading must not restore the removed commit-count badge');
+}
+
 async function savedProfiles(page) {
   return page.evaluate(() => {
     const raw = localStorage.getItem('git-pulse-profiles-v1');
@@ -119,6 +206,13 @@ async function savedCredentials(page) {
     const raw = localStorage.getItem('git-pulse-credentials-v1');
     return raw ? JSON.parse(raw).credentials : [];
   });
+}
+
+async function displayPreferences(page) {
+  return page.evaluate(key => {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  }, displayPreferenceKey);
 }
 
 async function savedAuth(page, repository = repo) {
@@ -167,7 +261,7 @@ try {
     assert.deepEqual(unexpected, []);
     await capture(page, 'initial-screen.png', 'Disconnected desktop welcome screen');
   });
-  await check('3D flow rotates, selects commits, and switches to a flat view', async () => {
+  await check('The default current-development scene owns the viewport and opens details on demand', async () => {
     await page.locator('#demo').click();
     await page.locator('#flowViewport .flow-node').first().waitFor({ state: 'visible' });
     const host = page.locator('.flow-host');
@@ -176,21 +270,58 @@ try {
     assert.ok(await page.locator('#flowViewport svg.flow-scene').count() > 0);
     assert.equal(await page.locator('#flowViewport .is-arrival').count(), 0,
       'initial history must not be presented as a newly received commit');
+    const focus = page.locator('#flowViewport input[aria-label="聚焦当前开发"]');
+    assert.equal(await focus.isVisible(), true);
+    assert.equal(await focus.isChecked(), true);
+    assert.equal(await page.locator('#detail').isVisible(), false,
+      'the inspector must leave the default graph its full working area until a node is selected');
+    assert.equal(await page.locator('.stats').isVisible(), false,
+      'numeric dashboard cards must not displace the spatial work area');
+    assert.equal(await page.locator('#flowViewport details.flow-view-options').evaluate(element => element.open), false);
+    assert.equal(await page.locator('#flowViewport details.flow-attention').evaluate(element => element.open), false);
+    const sceneSize = await page.locator('#flowViewport .flow-stage').evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      return { width: rect.width, height: rect.height, top: rect.top, viewportWidth: innerWidth, viewportHeight: innerHeight };
+    });
+    assert.ok(sceneSize.width >= sceneSize.viewportWidth * .6, `the current work graph is too narrow: ${JSON.stringify(sceneSize)}`);
+    assert.ok(sceneSize.height >= 340, `the current work graph is too short: ${JSON.stringify(sceneSize)}`);
+    assert.ok(sceneSize.top < sceneSize.viewportHeight * .5, `the current work graph begins below the useful viewport: ${JSON.stringify(sceneSize)}`);
+    assert.equal(await page.locator('#flowViewport .flow-node.is-head:not(.is-main-head)').count(), 5,
+      'the initial demo must show parallel development immediately, including the storage branch');
+    const focusedCount = await page.locator('#flowViewport .flow-node').count();
+    await assertNoFlowCounts(page);
+    await capture(page, 'flow-focus-demo.png', 'Default wide current-development view with synthetic parallel work, no count badges, and the inspector closed');
+
     const yaw = await host.getAttribute('data-yaw');
-    await page.locator('#flowViewport input[aria-label="旋转视角"]').press('ArrowRight');
+    const options = await openViewOptions(page);
+    await options.locator('input[aria-label="旋转视角"]').press('ArrowRight');
     await page.waitForFunction(previous => document.querySelector('.flow-host')?.dataset.yaw !== previous, yaw);
     assert.notEqual(await host.getAttribute('data-yaw'), yaw);
-    const first = page.locator('#flowViewport .flow-node').first();
+    await closeFlowPanels(page);
+    const first = page.locator('#flowViewport .flow-node.is-head:not(.is-main-head)').first();
     const selected = await first.getAttribute('data-sha');
     assert.match(selected || '', /^[a-f0-9]{40,64}$/i);
     await first.click();
+    assert.equal(await page.locator('#detail').isVisible(), true);
     assert.ok((await page.locator('#detail').innerText()).includes(selected));
-    await capture(page, 'flow-3d-demo.png', 'Rotatable 3D flow with synthetic branches and merges');
+    await capture(page, 'flow-focus-detail.png', 'A selected synthetic active branch opens its actual commit details beside the focused graph');
+    await page.locator('#inspectorToggle').click();
+    assert.equal(await page.locator('#detail').isVisible(), false);
+    await page.locator('#inspectorToggle').click();
+    assert.equal(await page.locator('#detail').isVisible(), true);
+    assert.ok((await page.locator('#detail').innerText()).includes(selected));
+    await page.locator('#inspectorToggle').click();
+    await focus.uncheck();
+    assert.ok(await page.locator('#flowViewport .flow-node').count() > focusedCount,
+      'turning focus off must recover older integrated paths without changing the repository');
+    await assertNoFlowCounts(page);
+    await capture(page, 'flow-3d-demo.png', 'Optional full-history 3D view of synthetic branches and merges, with unobtrusive count-free fold marks');
     await page.locator('#view2d').click();
     await page.waitForFunction(() => document.querySelector('.flow-host')?.dataset.mode === '2d');
     assert.equal(await host.getAttribute('data-mode'), '2d');
     assert.equal(await page.locator('#flowViewport').isVisible(), true);
-    await capture(page, 'flow-flat-demo.png', 'Flat flow layout using the same synthetic Git topology');
+    await assertNoFlowCounts(page);
+    await capture(page, 'flow-flat-demo.png', 'Optional full-history flat flow using the same synthetic Git topology');
     await showHistory(page);
   });
   await check('Synthetic demo renders a parent-linked graph and node details', async () => {
@@ -208,16 +339,51 @@ try {
     assert.equal(apiCount, 0);
   });
   await check('Live demo advances and pause stops further updates', async () => {
-    const count = await page.locator('#commits').innerText();
+    const count = await page.locator('#commits').textContent();
     await page.waitForFunction(previous => document.getElementById('commits').textContent !== previous,
       count, { timeout: 20000 });
     const pause = page.locator('#pause');
     if (await pause.count()) {
       await pause.click();
-      const paused = await page.locator('#commits').innerText();
+      const paused = await page.locator('#commits').textContent();
       await page.waitForTimeout(7000);
-      assert.equal(await page.locator('#commits').innerText(), paused);
+      assert.equal(await page.locator('#commits').textContent(), paused);
       await pause.click();
+    }
+  });
+  await check('Parallel demo work visibly merges and then settles into a clean mainline', async () => {
+    const cycle = await fixtureContext();
+    try {
+      await cycle.page.goto(`${base}/?demo=1`, { waitUntil: 'networkidle' });
+      await cycle.page.locator('#flowViewport .flow-node').first().waitFor({ state: 'visible' });
+      const host = cycle.page.locator('#flowViewport');
+      assert.equal(await host.locator('.flow-node.is-head:not(.is-main-head)').count(), 5);
+      assert.equal(await host.locator('.is-arrival').count(), 0);
+      await cycle.page.waitForFunction(() => document.querySelector('.flow-focus-status')?.dataset.reason === 'integrating'
+        && document.querySelector('#flowViewport .flow-node.is-merge-arrival'), undefined, { timeout: 35000 });
+      const convergence = await host.evaluate(element => {
+        const merge = element.querySelector('.flow-node.is-merge-arrival');
+        const parents = [...element.querySelectorAll('.flow-edge')]
+          .filter(edge => edge.dataset.child === merge.dataset.sha).map(edge => edge.dataset.parent);
+        return { merge: merge.dataset.sha, parents, allParentsVisible: parents.every(parent =>
+          element.querySelector(`.flow-node[data-sha="${parent}"]`)) };
+      });
+      assert.match(convergence.merge, /^[a-f0-9]{40}$/i);
+      assert.ok(convergence.parents.length >= 6,
+        'the first integration must include the prior mainline, the four working directions, and storage');
+      assert.equal(convergence.allParentsVisible, true,
+        'the short merge animation must retain the real contributing parent nodes');
+      await assertNoFlowCounts(cycle.page);
+      await capture(cycle.page, 'flow-merge-demo.png', 'A newly observed synthetic merge briefly retains its real contributing branch paths');
+      await cycle.page.waitForFunction(() => document.querySelector('.flow-focus-status')?.dataset.reason === 'integrated'
+        && document.querySelectorAll('#flowViewport .flow-node').length === 1, undefined, { timeout: 7000 });
+      assert.equal(await host.locator('.flow-node').getAttribute('data-sha'), convergence.merge);
+      assert.equal(await host.locator('.flow-node.is-head:not(.is-main-head)').count(), 0,
+        'the storage example must not pin old development history open forever');
+      assert.equal(cycle.api.requests.length, 0, 'the demonstration must remain independent of GitHub credentials');
+      await capture(cycle.page, 'flow-integrated-demo.png', 'After the merge finishes, focused synthetic development contracts to the current mainline');
+    } finally {
+      await cycle.context.close();
     }
   });
   await check('Branch search handles zero matches and recovers', async () => {
@@ -263,7 +429,7 @@ try {
     await page.locator('#lock').click();
     assert.equal(await page.locator('.commitrow').count(), 0);
     assert.equal(await page.locator('#flowViewport .flow-node').count(), 0);
-    assert.equal(await page.locator('#commits').innerText(), '—');
+    assert.equal(await page.locator('#commits').textContent(), '—');
     await page.locator('#settings').click();
     await selectSavedCredential(page);
     await page.locator('#password').fill('wrong-password-for-test');
@@ -405,6 +571,11 @@ try {
       node(2, [1], 'linear baseline refinement'),
       node(1, [], 'synthetic project root'),
     ];
+    const historicalDate = new Date(Date.now() - 60 * 86400000).toISOString();
+    for (const commit of flow.api.commits.filter(commit => [sha(1), sha(2), sha(3)].includes(commit.sha))) {
+      commit.commit.author.date = historicalDate;
+      commit.commit.committer.date = historicalDate;
+    }
     try {
       await flow.page.goto(base, { waitUntil: 'networkidle' });
       await flow.page.locator('#settings').click();
@@ -414,33 +585,463 @@ try {
       await flow.page.locator('#authDialog').waitFor({ state: 'hidden' });
       await flow.page.waitForFunction(() => document.getElementById('commits').textContent === '7');
       const host = flow.page.locator('.flow-host');
+      await flow.page.locator('#flowViewport input[aria-label="聚焦当前开发"]').uncheck();
       assert.equal(await host.getAttribute('data-compressed'), 'true');
+      await assertNoFlowCounts(flow.page);
       const initialCount = await flow.page.locator('#flowViewport .flow-node').count();
       assert.ok(initialCount < 7, 'ordinary linear history should be folded');
       assert.equal(await flow.page.locator('#flowViewport .is-arrival').count(), 0);
       const fold = flow.page.locator('#flowViewport .flow-fold').first();
       await fold.waitFor({ state: 'visible' });
+      for (const text of await flow.page.locator('#flowViewport .flow-fold').allTextContents()) {
+        assert.doesNotMatch(text, /\p{N}/u, 'fold markers must not display numeric commit counts');
+      }
+      assert.match(await fold.getAttribute('aria-label'), /展开/);
+      const appearance = async number => flow.page.locator(`#flowViewport .flow-node[data-sha="${sha(number)}"]`).evaluate(element => ({
+        scale: Number(element.dataset.scale), opacity: Number(element.dataset.opacity),
+      }));
+      const mainAppearance = await appearance(7);
+      const oldAppearance = await appearance(1);
+      assert.ok(Number.isFinite(mainAppearance.scale) && Number.isFinite(oldAppearance.scale));
+      assert.ok(mainAppearance.scale > oldAppearance.scale, 'the main head must be larger than old history in compressed mode');
+      assert.ok(mainAppearance.opacity > oldAppearance.opacity, 'old history must be visually quieter than the main head');
+      await flow.page.locator(`#flowViewport .flow-node[data-sha="${sha(1)}"]`).click();
+      await flow.page.waitForFunction(({ head, previous }) => Number(document.querySelector(`.flow-node[data-sha="${head}"]`)?.dataset.scale) > previous,
+        { head: sha(1), previous: oldAppearance.scale });
+      const selectedAppearance = await appearance(1);
+      assert.ok(selectedAppearance.opacity >= mainAppearance.opacity, 'selecting an old commit must restore its legibility');
+      await flow.page.locator(`#flowViewport .flow-node[data-sha="${sha(7)}"]`).click();
       await fold.click();
       assert.ok(await flow.page.locator('#flowViewport .flow-node').count() > initialCount,
         'expanding a folded segment must reveal actual commit nodes');
-      await flow.page.locator('#flowViewport input[aria-label="自动收拢历史"]').uncheck();
+      await setFlowCompression(flow.page, false);
       assert.equal(await host.getAttribute('data-compressed'), 'false');
       assert.equal(await flow.page.locator('#flowViewport .flow-node').count(), 7);
+      assert.equal(await flow.page.locator('#flowViewport .flow-node').evaluateAll(nodes => nodes.every(element =>
+        Number(element.dataset.scale) === 1 && Number(element.dataset.opacity) === 1)), true,
+      'turning compression off must restore the uniform base appearance');
       assert.match(await flow.page.locator('#groups').innerText(), /payments|ledger/i,
         'non-hardware branch words must create a repository-specific workflow label');
       assert.doesNotMatch(await flow.page.locator('#groups').innerText(), /CAM \/ 摄像头|DISP \/ 显示/);
 
+      await setFlowCompression(flow.page, true);
       flow.api.commits.unshift(node(8, [7, 6], 'Merge newly received synthetic ledger update'));
       flow.api.branches[0].commit.sha = sha(8);
       await flow.page.locator('#refresh').click();
       await flow.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
       assert.ok(await flow.page.locator('#flowViewport .is-merge-arrival').count() > 0,
         'only a newly received multi-parent commit should trigger a merge highlight');
+      const arrivalAppearance = await appearance(8);
+      const remainingHistoryAppearance = await appearance(1);
+      assert.ok(arrivalAppearance.scale > remainingHistoryAppearance.scale);
+      assert.ok(arrivalAppearance.opacity > remainingHistoryAppearance.opacity,
+        'a newly received merge must remain legible above the compressed old history');
       await flow.page.locator('#lock').click();
       assert.equal(await flow.page.locator('#flowViewport .flow-node').count(), 0);
       assert.equal(await flow.page.locator('#flowViewport .flow-fold').count(), 0);
     } finally {
       await flow.context.close();
+    }
+  });
+  await check('Active-development focus restores history, survives sharing, and contracts after a real merge', async () => {
+    const focused = await fixtureContext();
+    focused.api.branches = [
+      { name: 'main', commit: { sha: sha(5) } },
+      { name: 'agent-17/payments-ledger', commit: { sha: sha(7) } },
+    ];
+    focused.api.commits = [
+      node(7, [6], 'payments ledger active validation'),
+      node(6, [4], 'payments ledger active implementation'),
+      node(5, [4], 'current mainline maintenance'),
+      node(4, [3], 'current development branching point'),
+      node(3, [2], 'integrated historical refinement'),
+      node(2, [1], 'integrated historical baseline'),
+      node(1, [], 'synthetic historical root'),
+    ];
+    try {
+      await focused.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+      await focused.page.goto(base, { waitUntil: 'networkidle' });
+      await focused.page.locator('#settings').click();
+      await focused.page.locator('#repo').fill(repo);
+      await newCredential(focused.page, { save: false });
+      await focused.page.locator('#authForm button[type=submit]').click();
+      await focused.page.locator('#authDialog').waitFor({ state: 'hidden' });
+      await focused.page.waitForFunction(() => document.getElementById('commits').textContent === '7');
+      await focused.page.locator('#pause').click();
+      const host = focused.page.locator('#flowViewport');
+      const focus = host.locator('input[aria-label="聚焦当前开发"]');
+      assert.equal(await focus.isChecked(), true, 'active-development focus must be the default');
+      assert.equal(await host.getAttribute('data-focus-active'), 'true');
+      await setFlowCompression(focused.page, false);
+      assert.equal(await host.locator('.flow-node').count(), 4,
+        'only the active branch, its branching point, and the current mainline should remain');
+      assert.equal(await host.locator(`.flow-node[data-sha="${sha(1)}"]`).count(), 0);
+      assert.equal(await host.locator(`.flow-node[data-sha="${sha(4)}"]`).count(), 1);
+      assert.equal(await host.locator(`.flow-node[data-sha="${sha(7)}"]`).count(), 1);
+      assert.equal(await focused.page.locator('#commits').textContent(), '7', 'hidden history remains loaded');
+
+      await focus.uncheck();
+      assert.equal(await host.getAttribute('data-focus-active'), 'false');
+      assert.equal(await host.locator('.flow-node').count(), 7);
+      assert.equal(await host.locator(`.flow-node[data-sha="${sha(1)}"]`).count(), 1);
+      await focused.page.locator('#shareSettings').click();
+      await focused.page.locator('#shareConsent').check();
+      await focused.page.locator('#copyConfig').click();
+      const sharedText = await focused.page.evaluate(() => navigator.clipboard.readText());
+      const sharedConfig = JSON.parse(sharedText);
+      assert.equal(sharedConfig.flow.focusActive, false, 'sharing must retain an explicitly disabled focus setting');
+      assert.equal(sharedConfig.flow.compressed, false);
+      await focused.page.locator('#closeConfig').click();
+
+      await focus.check();
+      assert.equal(await host.locator('.flow-node').count(), 4, 're-enabling focus must hide the old prefix again');
+      assert.equal(await host.locator(`.flow-node[data-sha="${sha(1)}"]`).count(), 0);
+      await focused.page.locator('#shareSettings').click();
+      await focused.page.locator('#configText').fill(sharedText);
+      const beforeImport = focused.api.requests.length;
+      await focused.page.locator('#importConfig').click();
+      await focused.page.waitForFunction(() => document.querySelector('#flowViewport')?.dataset.focusActive === 'false');
+      assert.equal(await focus.isChecked(), false);
+      assert.equal(await host.locator('.flow-node').count(), 7, 'imported focus=false must restore the full loaded history');
+      assert.equal(focused.api.requests.length, beforeImport);
+      await focused.page.locator('#closeConfig').click();
+
+      const legacyConfig = structuredClone(sharedConfig);
+      delete legacyConfig.flow.focusActive;
+      await focused.page.locator('#shareSettings').click();
+      await focused.page.locator('#configText').fill(JSON.stringify(legacyConfig));
+      const beforeLegacyImport = focused.api.requests.length;
+      await focused.page.locator('#importConfig').click();
+      await focused.page.waitForFunction(() => document.querySelector('#flowViewport')?.dataset.focusActive === 'true');
+      assert.equal(await focus.isChecked(), true, 'configurations without focusActive must use the new default');
+      assert.equal(await host.locator('.flow-node').count(), 4);
+      assert.equal(focused.api.requests.length, beforeLegacyImport);
+      await focused.page.locator('#closeConfig').click();
+
+      focused.api.commits.unshift(node(8, [5, 7], 'Merge the active synthetic payments branch'));
+      focused.api.branches[0].commit.sha = sha(8);
+      await focused.page.locator('#refresh').click();
+      await focused.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
+      await focused.page.waitForFunction(() => document.querySelector('.flow-focus-status')?.dataset.reason === 'integrating');
+      assert.equal(await host.locator(`.flow-node.is-merge-arrival[data-sha="${sha(8)}"]`).count(), 1);
+      assert.equal(await host.locator(`.flow-edge[data-child="${sha(8)}"][data-parent="${sha(7)}"]`).count(), 1,
+        'the merge arrival must show the real active-branch parent before its path is filed into history');
+      await focused.page.waitForFunction(() => document.querySelectorAll('#flowViewport .flow-node').length === 1
+        && document.querySelector('.flow-focus-status')?.dataset.reason === 'integrated', undefined, { timeout: 7000 });
+      assert.equal(await host.locator('.flow-node').count(), 1,
+        'after its merge transition, the focused graph should contract to the current main head');
+      assert.equal(await host.locator('.flow-node').getAttribute('data-sha'), sha(8));
+      assert.equal(await focused.page.locator('#branches').textContent(), '2', 'focusing must not remove the remote branch');
+      await focus.uncheck();
+      assert.equal(await host.locator('.flow-node').count(), 8, 'all original nodes and the new merge remain recoverable');
+      assert.equal(await host.locator(`.flow-node[data-sha="${sha(7)}"]`).count(), 1);
+    } finally {
+      await focused.context.close();
+    }
+  });
+  await check('Branch attention handles idle, snooze, pin, sharing, and an old-dated new head without claiming a merge', async () => {
+    const attention = await fixtureContext();
+    const { names, datedNode } = configureAttentionFixture(attention.api);
+    try {
+      await attention.context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+      await attention.page.goto(base, { waitUntil: 'networkidle' });
+      await attention.page.locator('#settings').click();
+      await attention.page.locator('#repo').fill(repo);
+      await newCredential(attention.page, { save: false });
+      await attention.page.locator('#authForm button[type=submit]').click();
+      await attention.page.locator('#authDialog').waitFor({ state: 'hidden' });
+      await attention.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
+      await attention.page.locator('#pause').click();
+      const host = attention.page.locator('#flowViewport');
+      const focus = host.locator('input[aria-label="聚焦当前开发"]');
+      const autoHide = host.locator('input[aria-label="收起闲置分支"]');
+      const inactivity = host.locator('select.flow-inactive-days');
+      const row = name => host.locator(`.flow-attention-row[data-branch="${name}"]`);
+      const shown = n => host.locator(`.flow-node[data-sha="${sha(n)}"]`);
+      await setFlowCompression(attention.page, false);
+      await openBranchAttention(attention.page);
+      assert.equal(await autoHide.isChecked(), true);
+      assert.equal(await inactivity.inputValue(), '7');
+      assert.equal(await host.getAttribute('data-deferred-count'), '2');
+      assert.equal(await row(names.idle).getAttribute('data-status'), 'inactive');
+      assert.equal(await row(names.pinned).getAttribute('data-status'), 'inactive');
+      assert.equal(await row(names.active).getAttribute('data-status'), 'active');
+      assert.equal(await shown(6).count(), 0);
+      assert.equal(await shown(8).count(), 0);
+      assert.equal(await shown(4).count(), 1);
+      assert.equal(await row('main').count(), 0, 'main must not have a snooze or pin control');
+      assert.equal(await host.locator('.flow-node').count(), 4);
+      assert.equal(await attention.page.locator('#branches').textContent(), '5');
+
+      await setBranchAttention(attention.page, names.pinned, 'pin');
+      assert.equal(await row(names.pinned).getAttribute('data-status'), 'pinned');
+      assert.equal(await shown(8).count(), 1, 'a pinned old branch must remain in the active view');
+      await setBranchAttention(attention.page, names.snoozed, 'snooze');
+      assert.equal(await row(names.snoozed).getAttribute('data-status'), 'snooze');
+      assert.equal(await shown(7).count(), 0);
+      assert.equal(await host.getAttribute('data-deferred-count'), '2');
+      await capture(attention.page, 'flow-branch-attention.png', 'Synthetic branch attention controls with active, idle, snoozed, and pinned branches');
+
+      await setAutomaticHiding(attention.page, false);
+      assert.equal(await host.getAttribute('data-auto-hide-inactive'), 'false');
+      assert.equal(await inactivity.inputValue(), '7', 'switching automatic hiding off must keep the chosen period');
+      assert.equal(await shown(6).count(), 1, 'the automatic idle branch must return when its switch is off');
+      assert.equal(await shown(7).count(), 0, 'manual current-head snoozes must remain effective with automatic hiding off');
+      assert.equal(await host.getAttribute('data-deferred-count'), '1');
+
+      await attention.page.locator('#shareSettings').click();
+      await attention.page.locator('#shareConsent').check();
+      await attention.page.locator('#copyConfig').click();
+      const sharedText = await attention.page.evaluate(() => navigator.clipboard.readText());
+      const sharedConfig = JSON.parse(sharedText);
+      assert.equal(sharedConfig.flow.autoHideInactive, false);
+      assert.equal(sharedConfig.flow.inactiveDays, 7);
+      assert.deepEqual([...sharedConfig.flow.branchRules].sort((a, b) => a.name.localeCompare(b.name)), [
+        { name: names.snoozed, mode: 'snooze', sha: sha(7) },
+        { name: names.pinned, mode: 'pin' },
+      ].sort((a, b) => a.name.localeCompare(b.name)));
+      await attention.page.locator('#closeConfig').click();
+
+      await setAutomaticHiding(attention.page, true);
+      assert.equal(await shown(6).count(), 0, 're-enabling automatic hiding must restore the previous idle period');
+      assert.equal(await shown(7).count(), 0);
+      assert.equal(await host.getAttribute('data-deferred-count'), '2');
+
+      await setBranchAttention(attention.page, names.snoozed, 'auto');
+      assert.equal(await row(names.snoozed).getAttribute('data-status'), 'active');
+      assert.equal(await shown(7).count(), 1, 'restoring automatic attention must remove the current-head snooze');
+      await setBranchAttention(attention.page, names.pinned, 'auto');
+      assert.equal(await row(names.pinned).getAttribute('data-status'), 'active');
+      await inactivity.selectOption('0');
+      assert.equal(await host.getAttribute('data-inactive-days'), '0');
+      assert.equal(await host.getAttribute('data-deferred-count'), '0');
+      assert.equal(await shown(6).count(), 1, 'disabling automatic inactivity must reveal old unmerged work');
+
+      await attention.page.locator('#shareSettings').click();
+      await attention.page.locator('#configText').fill(sharedText);
+      const beforeImport = attention.api.requests.length;
+      await attention.page.locator('#importConfig').click();
+      await attention.page.waitForFunction(() => document.querySelector('#flowViewport')?.dataset.inactiveDays === '7');
+      assert.equal(attention.api.requests.length, beforeImport);
+      assert.equal(await autoHide.isChecked(), false, 'sharing must round-trip a disabled automatic hiding switch');
+      assert.equal(await row(names.snoozed).getAttribute('data-status'), 'snooze');
+      assert.equal(await row(names.pinned).getAttribute('data-status'), 'pinned');
+      assert.equal(await shown(6).count(), 1);
+      assert.equal(await shown(7).count(), 0);
+      assert.equal(await shown(8).count(), 1);
+      await attention.page.locator('#closeConfig').click();
+
+      const legacyConfig = structuredClone(sharedConfig);
+      delete legacyConfig.flow.autoHideInactive;
+      delete legacyConfig.flow.inactiveDays;
+      delete legacyConfig.flow.branchRules;
+      await attention.page.locator('#shareSettings').click();
+      await attention.page.locator('#configText').fill(JSON.stringify(legacyConfig));
+      const beforeLegacyImport = attention.api.requests.length;
+      await attention.page.locator('#importConfig').click();
+      assert.equal(attention.api.requests.length, beforeLegacyImport);
+      assert.equal(await autoHide.isChecked(), true, 'older configuration must default to automatic hiding enabled');
+      assert.equal(await inactivity.inputValue(), '7');
+      assert.equal(await row(names.snoozed).getAttribute('data-status'), 'active');
+      await attention.page.locator('#closeConfig').click();
+      await attention.page.locator('#shareSettings').click();
+      const normalizedLegacy = JSON.parse(await attention.page.locator('#configText').inputValue());
+      assert.equal(normalizedLegacy.flow.autoHideInactive, true);
+      assert.equal(normalizedLegacy.flow.inactiveDays, 7);
+      assert.deepEqual(normalizedLegacy.flow.branchRules, []);
+      await attention.page.locator('#closeConfig').click();
+
+      for (const name of Object.values(names)) await setBranchAttention(attention.page, name, 'snooze');
+      assert.equal(await host.getAttribute('data-deferred-count'), '4');
+      assert.equal(await host.locator('.flow-node').count(), 1);
+      assert.equal(await shown(4).count(), 1);
+      assert.notEqual(await host.locator('.flow-focus-status').getAttribute('data-reason'), 'integrated',
+        'deferred branches must not be described as proven merged');
+      assert.match(await host.locator('.flow-attention-summary').innerText(), /分支管理/,
+        'the focused view must retain an entry point for deferred branches');
+      assert.doesNotMatch(await host.locator('.flow-attention-summary').innerText(), /\p{N}/u,
+        'the branch-management entry must not reintroduce numeric badges');
+      assert.equal(await host.locator('.flow-attention-summary').isVisible(), true);
+      assert.equal(await attention.page.locator('#branches').textContent(), '5');
+
+      attention.api.commits.unshift(datedNode(9, [7], 'Synthetic newly observed head with an older commit timestamp', 60));
+      attention.api.branches.find(branch => branch.name === names.snoozed).commit.sha = sha(9);
+      await attention.page.locator('#refresh').click();
+      await attention.page.waitForFunction(() => document.getElementById('commits').textContent === '9');
+      assert.equal(await row(names.snoozed).getAttribute('data-status'), 'active');
+      assert.equal(await shown(9).count(), 1,
+        'a changed head must wake up even when its commit timestamp is old and its prior head was snoozed');
+      assert.equal(await host.getAttribute('data-deferred-count'), '3');
+      await focus.uncheck();
+      assert.equal(await host.locator('.flow-node').count(), 9, 'all deferred histories remain available outside focus');
+      await focus.check();
+      assert.equal(await shown(6).count(), 0);
+      await attention.page.locator('#branchSearch').fill(names.idle);
+      await attention.page.locator('#groups .branch').filter({ hasText: names.idle }).click();
+      assert.equal(await focus.isChecked(), true);
+      assert.equal(await shown(6).count(), 1, 'an explicit old-branch selection must bypass attention hiding');
+      assert.equal(await shown(1).count(), 1);
+      await attention.page.locator('#all').click();
+      await attention.page.locator('#branchSearch').fill('');
+      assert.equal(await shown(6).count(), 0);
+      assert.equal(await shown(9).count(), 1);
+    } finally {
+      await attention.context.close();
+    }
+  });
+  await check('Anonymous demo remembers display switches and the idle period across reloads without storing repository credentials', async () => {
+    const preferences = await fixtureContext();
+    try {
+      await preferences.page.goto(base, { waitUntil: 'networkidle' });
+      await preferences.page.locator('#demo').click();
+      await preferences.page.locator('#flowViewport .flow-node').first().waitFor({ state: 'visible' });
+      const host = preferences.page.locator('#flowViewport');
+      const focus = host.locator('input[aria-label="聚焦当前开发"]');
+      const compression = host.locator('input[aria-label="自动收拢历史"]');
+      const autoHide = host.locator('input[aria-label="收起闲置分支"]');
+      const inactivity = host.locator('select.flow-inactive-days');
+      await openBranchAttention(preferences.page);
+      await inactivity.selectOption('14');
+      await setAutomaticHiding(preferences.page, false);
+      await focus.uncheck();
+      await setFlowCompression(preferences.page, false);
+      const disabled = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactiveDays: 14 };
+      assert.deepEqual(await displayPreferences(preferences.page), disabled,
+        'page preference storage must contain only the four display settings and its version');
+      assert.equal((await savedProfiles(preferences.page)).length, 0);
+      assert.equal((await savedCredentials(preferences.page)).length, 0);
+
+      await preferences.page.reload({ waitUntil: 'networkidle' });
+      await preferences.page.locator('#demo').click();
+      await preferences.page.locator('#flowViewport .flow-node').first().waitFor({ state: 'visible' });
+      await openBranchAttention(preferences.page);
+      assert.equal(await focus.isChecked(), false);
+      assert.equal(await compression.isChecked(), false);
+      assert.equal(await autoHide.isChecked(), false);
+      assert.equal(await inactivity.inputValue(), '14');
+      assert.deepEqual(await displayPreferences(preferences.page), disabled);
+
+      await focus.check();
+      await setFlowCompression(preferences.page, true);
+      await setAutomaticHiding(preferences.page, true);
+      await inactivity.selectOption('3');
+      const enabled = { version: 1, compressed: true, focusActive: true, autoHideInactive: true, inactiveDays: 3 };
+      assert.deepEqual(await displayPreferences(preferences.page), enabled);
+      await preferences.page.reload({ waitUntil: 'networkidle' });
+      await preferences.page.locator('#demo').click();
+      await preferences.page.locator('#flowViewport .flow-node').first().waitFor({ state: 'visible' });
+      await openBranchAttention(preferences.page);
+      assert.equal(await focus.isChecked(), true);
+      assert.equal(await compression.isChecked(), true);
+      assert.equal(await autoHide.isChecked(), true);
+      assert.equal(await inactivity.inputValue(), '3');
+      assert.deepEqual(await displayPreferences(preferences.page), enabled);
+      assert.equal(preferences.api.requests.length, 0, 'anonymous demo preferences must not trigger GitHub requests');
+      assert.equal((await savedProfiles(preferences.page)).length, 0);
+      assert.equal((await savedCredentials(preferences.page)).length, 0);
+    } finally {
+      await preferences.context.close();
+    }
+  });
+  await check('Saved branch attention survives reopening and does not follow a shared Token into another repository', async () => {
+    const saved = await fixtureContext();
+    const { names } = configureAttentionFixture(saved.api);
+    try {
+      await saved.page.goto(base, { waitUntil: 'networkidle' });
+      await saved.page.locator('#settings').click();
+      await saved.page.locator('#repo').fill(repo);
+      await newCredential(saved.page, { encrypted: false });
+      await saved.page.locator('#authForm button[type=submit]').click();
+      await saved.page.locator('#authDialog').waitFor({ state: 'hidden' });
+      await saved.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
+      const credential = (await savedCredentials(saved.page))[0];
+      const originalProfileId = (await savedProfiles(saved.page)).find(profile => profile.repo === repo).id;
+      await setBranchAttention(saved.page, names.snoozed, 'snooze');
+      await saved.page.waitForFunction(({ repository, branch, head }) => {
+        const profile = JSON.parse(localStorage.getItem('git-pulse-profiles-v1')).profiles.find(item => item.repo === repository);
+        return profile?.settings.flow.branchRules.some(rule => rule.name === branch && rule.mode === 'snooze' && rule.sha === head);
+      }, { repository: repo, branch: names.snoozed, head: sha(7) });
+      await saved.page.locator('#lock').click();
+      await saved.page.locator('#demo').click();
+      await saved.page.locator('#flowViewport .flow-node').first().waitFor({ state: 'visible' });
+      await openBranchAttention(saved.page);
+      await saved.page.locator('#flowViewport select.flow-inactive-days').selectOption('14');
+      await setAutomaticHiding(saved.page, false);
+      await saved.page.locator('#flowViewport input[aria-label="聚焦当前开发"]').uncheck();
+      await setFlowCompression(saved.page, false);
+      const anonymousDefaults = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactiveDays: 14 };
+      assert.deepEqual(await displayPreferences(saved.page), anonymousDefaults);
+      await saved.page.locator('#savedProfiles .saved-profile-open').filter({ hasText: repo }).click();
+      await saved.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
+      await openBranchAttention(saved.page);
+      assert.equal(await saved.page.locator('#flowViewport input[aria-label="聚焦当前开发"]').isChecked(), true);
+      assert.equal(await saved.page.locator('#flowViewport input[aria-label="自动收拢历史"]').isChecked(), true);
+      assert.equal(await saved.page.locator('#flowViewport input[aria-label="收起闲置分支"]').isChecked(), true);
+      assert.equal(await saved.page.locator('#flowViewport select.flow-inactive-days').inputValue(), '7');
+      assert.deepEqual(await displayPreferences(saved.page), anonymousDefaults,
+        'opening a repository card must use its own settings without replacing the anonymous page defaults');
+      assert.equal(await saved.page.locator(`.flow-attention-row[data-branch="${names.snoozed}"]`).getAttribute('data-status'), 'snooze');
+      assert.equal(await saved.page.locator(`#flowViewport .flow-node[data-sha="${sha(7)}"]`).count(), 0,
+        'a saved current-head snooze must be reapplied after connection reset');
+
+      // Two cards for one repository keep independent presentation choices.
+      // Switching must not autosave the reset state over the previous card.
+      await saved.page.locator('#addSavedConnection').click();
+      await saved.page.locator('#repo').fill(repo);
+      await saved.page.locator('#credentialSelect').selectOption(credential.id);
+      await saved.page.locator('#authForm button[type=submit]').click();
+      await saved.page.locator('#authDialog').waitFor({ state: 'hidden' });
+      await saved.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
+      const alternateProfileId = (await savedProfiles(saved.page)).find(profile => profile.repo === repo && profile.id !== originalProfileId).id;
+      await openBranchAttention(saved.page);
+      if (await saved.page.locator(`.flow-attention-row[data-branch="${names.snoozed}"]`).getAttribute('data-status') === 'snooze') {
+        await setBranchAttention(saved.page, names.snoozed, 'auto');
+      }
+      await setBranchAttention(saved.page, names.idle, 'pin');
+      await saved.page.waitForFunction(({ profileId, branch }) => {
+        const profile = JSON.parse(localStorage.getItem('git-pulse-profiles-v1')).profiles.find(item => item.id === profileId);
+        return profile?.settings.flow.branchRules.length === 1 && profile.settings.flow.branchRules[0].name === branch
+          && profile.settings.flow.branchRules[0].mode === 'pin';
+      }, { profileId: alternateProfileId, branch: names.idle });
+      await saved.page.locator(`.saved-profile[data-profile-id="${originalProfileId}"] .saved-profile-open`).click();
+      await saved.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
+      assert.equal(await saved.page.locator(`.flow-attention-row[data-branch="${names.snoozed}"]`).getAttribute('data-status'), 'snooze');
+      assert.equal(await saved.page.locator(`#flowViewport .flow-node[data-sha="${sha(7)}"]`).count(), 0);
+      assert.deepEqual((await savedProfiles(saved.page)).find(profile => profile.id === alternateProfileId).settings.flow.branchRules,
+        [{ name: names.idle, mode: 'pin' }]);
+      await saved.page.locator(`.saved-profile[data-profile-id="${alternateProfileId}"] .saved-profile-open`).click();
+      await saved.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
+      assert.equal(await saved.page.locator(`.flow-attention-row[data-branch="${names.idle}"]`).getAttribute('data-status'), 'pinned');
+      assert.equal(await saved.page.locator(`#flowViewport .flow-node[data-sha="${sha(6)}"]`).count(), 1);
+      assert.deepEqual((await savedProfiles(saved.page)).find(profile => profile.id === originalProfileId).settings.flow.branchRules,
+        [{ name: names.snoozed, mode: 'snooze', sha: sha(7) }]);
+
+      const otherRepo = 'fixture/parallel-playground';
+      saved.api.repositories.add(otherRepo);
+      await saved.page.locator('#addSavedConnection').click();
+      await saved.page.locator('#repo').fill(otherRepo);
+      await saved.page.locator('#credentialSelect').selectOption(credential.id);
+      await saved.page.locator('#remember').check();
+      await saved.page.locator('#authForm button[type=submit]').click();
+      await saved.page.locator('#authDialog').waitFor({ state: 'hidden' });
+      await saved.page.waitForFunction(expected => document.getElementById('repoTitle').textContent === expected
+        && document.getElementById('commits').textContent === '8', otherRepo);
+      await openBranchAttention(saved.page);
+      assert.equal(await saved.page.locator(`.flow-attention-row[data-branch="${names.snoozed}"]`).getAttribute('data-status'), 'active');
+      assert.equal(await saved.page.locator(`#flowViewport .flow-node[data-sha="${sha(7)}"]`).count(), 1,
+        'a same-named branch in another repository must not inherit the original repository rule');
+      assert.equal(await saved.page.locator(`.flow-attention-row[data-branch="${names.idle}"]`).getAttribute('data-status'), 'inactive');
+      const profiles = await savedProfiles(saved.page);
+      assert.equal(profiles.length, 3);
+      assert.deepEqual(profiles.find(profile => profile.repo === otherRepo).settings.flow.branchRules, []);
+      assert.deepEqual(profiles.find(profile => profile.id === originalProfileId).settings.flow.branchRules,
+        [{ name: names.snoozed, mode: 'snooze', sha: sha(7) }]);
+      assert.deepEqual(profiles.find(profile => profile.id === alternateProfileId).settings.flow.branchRules,
+        [{ name: names.idle, mode: 'pin' }]);
+      assert.equal((await savedCredentials(saved.page)).length, 1);
+      assert.ok(profiles.every(profile => profile.credentialId === credential.id));
+    } finally {
+      await saved.context.close();
     }
   });
   await check('Encrypted sharing copies ciphertext and validates imports before changing a connection', async () => {
@@ -476,7 +1077,7 @@ try {
         'invalid text must be rejected before it can change a connection');
       await shared.page.waitForFunction(() => document.getElementById('configStatus').textContent.length > 0);
       assert.equal(await shared.page.locator('#repoTitle').innerText(), repo);
-      assert.equal(await shared.page.locator('#commits').innerText(), '5');
+      assert.equal(await shared.page.locator('#commits').textContent(), '5');
       assert.ok(await shared.page.locator('#flowViewport .flow-node').count() > 0);
 
       const sameRepository = { ...settings, view: '2d' };
@@ -490,7 +1091,7 @@ try {
       const beforeImport = shared.api.requests.length;
       const existingProfileIds = new Set((await savedProfiles(shared.page)).map(profile => profile.id));
       await shared.page.locator('#importConfig').click();
-      assert.equal(await shared.page.locator('#commits').innerText(), '5',
+      assert.equal(await shared.page.locator('#commits').textContent(), '5',
         'importing the same repository may update its view without discarding its current session');
       assert.equal(shared.api.requests.length, beforeImport, 'import must not automatically use received credentials');
       await shared.page.waitForFunction(() => document.querySelector('.flow-host')?.dataset.mode === '2d');
@@ -514,7 +1115,8 @@ try {
       await shared.page.waitForFunction(() => document.querySelector('.flow-host')?.dataset.mode === '2d');
 
       await shared.page.locator('#shareSettings').click();
-      const otherRepository = { ...sameRepository, repo: 'fixture/another-project', auth: { mode: 'none' } };
+      const otherRepository = { ...sameRepository, repo: 'fixture/another-project', auth: { mode: 'none' },
+        flow: { ...sameRepository.flow, branchRules: [{ name: 'only-in-other-project', mode: 'pin' }] } };
       await shared.page.locator('#configText').fill(JSON.stringify(otherRepository));
       await shared.page.locator('#importConfig').click();
       await shared.page.waitForFunction(() => document.getElementById('commits').textContent === '—');
@@ -523,6 +1125,13 @@ try {
       assert.doesNotMatch(await shared.page.locator('#flowViewport').textContent(), /<img src=x|Synthetic display update/);
       assert.equal(shared.api.requests.some(request => request.pathname.startsWith('/repos/fixture/another-project') && request.hasAuthorization), false,
         'importing another repository must never send the old token to it');
+      await shared.page.locator('#closeConfig').click();
+      await shared.page.locator('#shareSettings').click();
+      const priorRepositoryShare = JSON.parse(await shared.page.locator('#configText').inputValue());
+      assert.equal(priorRepositoryShare.repo, repo);
+      assert.equal(priorRepositoryShare.flow.branchRules.some(rule => rule.name === 'only-in-other-project'), false,
+        'a pending import for another repository must not contaminate the prior repository sharing settings');
+      await shared.page.locator('#closeConfig').click();
     } finally {
       await shared.context.close();
     }
@@ -603,8 +1212,23 @@ try {
     assert.ok(sizes.width <= sizes.viewport + 1, `page horizontally overflows: ${JSON.stringify(sizes)}`);
     assert.equal(await small.page.locator('#lock').isVisible(), true,
       'mobile users must retain a lock action without deleting saved credentials');
-    await capture(small.page, 'mobile-flow-demo.png', 'Mobile 3D flow with synthetic data and reduced motion');
+    assert.equal(await small.page.locator('#detail').isVisible(), false);
+    assert.equal(await small.page.locator('#flowViewport input[aria-label="聚焦当前开发"]').isVisible(), true);
+    await assertNoFlowCounts(small.page);
+    await capture(small.page, 'mobile-flow-demo.png', 'Default mobile current-development view with synthetic data, the inspector closed, and reduced motion');
+    const options = await openViewOptions(small.page);
+    assert.equal(await options.locator('input[aria-label="缩放"]').isVisible(), true);
+    const zoom = await small.page.locator('#flowViewport').getAttribute('data-zoom');
+    await options.locator('input[aria-label="缩放"]').press('ArrowRight');
+    await small.page.waitForFunction(previous => document.querySelector('#flowViewport')?.dataset.zoom !== previous, zoom);
+    await closeFlowPanels(small.page);
+    await small.page.locator('#flowViewport .flow-node.is-head').first().click();
+    assert.equal(await small.page.locator('#detail').isVisible(), true,
+      'a mobile node selection must still expose its actual commit details');
+    await small.page.locator('#inspectorToggle').click();
+    assert.equal(await small.page.locator('#detail').isVisible(), false);
     await showHistory(small.page);
+    await small.page.locator('.commitrow').first().click();
     await capture(small.page, 'mobile-demo.png', 'Mobile synthetic demo with reduced-motion enabled');
     await small.context.close();
   });

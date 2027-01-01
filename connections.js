@@ -296,11 +296,20 @@ export function createConnectionsUI({ host, onConnect, onDisconnect, getConnecti
           }
         } else auth = { mode: 'plain', token };
       }
-      const settings = settingsNow();
+      const profileForSettings = selectedId && profiles ? profiles.get(selectedId) : null;
+      const connection = getConnection() || {};
+      const matchesProfile = profileForSettings && sameRepo(profileForSettings.repo, repo);
+      const matchesActive = connection.connected && sameRepo(connection.repo, repo) && activeProfileId === selectedId;
+      const settings = matchesProfile && !matchesActive ? validateSettings(profileForSettings.settings) : settingsNow();
+      // Branch attention belongs to one repository. A reused token does not
+      // carry an unrelated repository's branch names or visibility choices.
+      if (!matchesProfile && (!connection.connected || !sameRepo(connection.repo, repo))) settings.flow.branchRules = [];
       checkEpoch(id);
       await onConnect({ repo, token }); checkEpoch(id); connectionVerified = true;
+      applySettings(settings);
+      const appliedSettings = settingsNow();
       let saved = null;
-      if (remember) saved = persistConnection({ profileId: selectedId, repo, settings, credential, auth,
+      if (remember) saved = persistConnection({ profileId: selectedId, repo, settings: appliedSettings, credential, auth,
         label: credentialLabel.value.trim() ? label : credential?.label || titleFor(`${repo.split('/')[0]} · GitHub Token`) });
       checkEpoch(id);
       const selectedProfile = selectedId && profiles ? profiles.get(selectedId) : null;
@@ -335,7 +344,7 @@ export function createConnectionsUI({ host, onConnect, onDisconnect, getConnecti
     try {
       if (profileId) { requireStores(); profile = profiles.get(profileId); if (!profile) fail('这张仓库卡已不存在'); }
       if (profile) {
-        applySettings(validateSettings(profile.settings)); repoInput.value = profile.repo;
+        repoInput.value = profile.repo;
         if (!profile.credentialId && profile.auth?.mode !== 'none') inlineAuth = profile.auth;
       } else repoInput.value = getConnection()?.repo || '';
       buildCredentialOptions(true);
@@ -438,6 +447,7 @@ export function createConnectionsUI({ host, onConnect, onDisconnect, getConnecti
       : mode === 'password'
         ? '此配置包含加密 Token。拿到配置并获得解锁口令的人，可使用这枚 Token 的全部实际 GitHub 权限，可能包括其他私有仓库；配置里的仓库名不会限制 Token 权限。口令不包含在配置中。'
         : '这是匿名仓库配置，不包含 Token。带凭据的配置会同时授予接收者那枚 Token 的实际权限。';
+    shareWarning.textContent += ' 设置过分支关注规则时，配置也包含对应分支名与暂不关注的提交编号。';
   }
   function updateConfigValidity({ resetConsent = false } = {}) {
     if (resetConsent) shareConsent.checked = false;
@@ -486,7 +496,10 @@ export function createConnectionsUI({ host, onConnect, onDisconnect, getConnecti
         else if (connection.token) auth = { mode: 'plain', token: connection.token };
         else if (activeProfileId && profiles) {
           const profile = profiles.get(activeProfileId);
-          if (profile && sameRepo(profile.repo, repo)) auth = resolveProfileAuth(profile, credentials);
+          if (profile && sameRepo(profile.repo, repo)) {
+            auth = resolveProfileAuth(profile, credentials);
+            if (!connection.connected) settings = profile.settings;
+          }
         }
       }
       showConfig(validateConfig({ app: 'git-pulse', version: 1, repo, ...settings, auth }));
@@ -560,7 +573,9 @@ export function createConnectionsUI({ host, onConnect, onDisconnect, getConnecti
       const connection = getConnection() || {};
       if (busy) cancelAuth();
       if (connection.repo && !sameRepo(connection.repo, bundle.repo)) onDisconnect();
-      applySettings(settings);
+      // A different repository stays in its pending card until opened. Its
+      // branch names must not become the current repository's share settings.
+      if (connection.connected && sameRepo(connection.repo, bundle.repo)) applySettings(settings);
       cardSignature = ''; refresh();
       configStatus.textContent = bundle.auth.mode === 'password' ? '已导入为待验证仓库卡。点击仓库卡并输入口令后才会连接 GitHub。'
         : '已导入为待验证仓库卡。点击仓库卡后才会连接 GitHub。';
@@ -581,6 +596,23 @@ export function createConnectionsUI({ host, onConnect, onDisconnect, getConnecti
     } catch (error) { configStatus.textContent = safeMessage(error); }
   };
 
+  function saveCurrentSettings(settings = settingsNow()) {
+    const connection = getConnection() || {};
+    if (busy || !activeProfileId || !connection.connected || !profiles) return false;
+    try {
+      const profile = profiles.get(activeProfileId);
+      if (!profile || !sameRepo(profile.repo, connection.repo)) return false;
+      const next = validateSettings(settings);
+      if (JSON.stringify(profile.settings) === JSON.stringify(next)) return true;
+      profiles.save({ ...profile, settings: next });
+      cardSignature = ''; refresh();
+      return true;
+    } catch (error) {
+      cardsNotice.textContent = '当前显示已更新，仓库设置未能保存。' + safeMessage(error);
+      return false;
+    }
+  }
+
   function lock() {
     epoch++; configEpoch++; defaultPassword = ''; sessionTokens.clear(); sessionVersions.clear();
     activeProfileId = ''; activeCredentialId = ''; inlineAuth = null; selectedProfileId = '';
@@ -593,7 +625,7 @@ export function createConnectionsUI({ host, onConnect, onDisconnect, getConnecti
   }
   const pageHide = () => lock(); window.addEventListener('pagehide', pageHide);
   refresh(); syncAuthControls();
-  return { open, openShare, refresh, lock,
+  return { open, openShare, refresh, lock, saveCurrentSettings,
     destroy() {
       lock(); disposed = true; authForm.removeEventListener('submit', onSubmit);
       authDialog.removeEventListener('cancel', authCancel); authDialog.removeEventListener('close', authClosed);

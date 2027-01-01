@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { encryptVault, decryptVault } from './core.js';
-import { ConfigError, MAX_CONFIG_BYTES, defaultSettings, validateSettings, validateAuth, validateConfig, serializeConfig, parseConfig } from './config.js';
+import { ConfigError, MAX_CONFIG_BYTES, defaultSettings, validateSettings, validateAuth, validateConfig, serializeConfig, parseConfig, validateDisplayPreferences } from './config.js';
 
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 const secret = 'synthetic-share-token-only';
@@ -18,7 +18,9 @@ test('share configuration normalizes only supported settings and supplies fresh 
   assert.deepEqual(value.auth, { mode: 'none' });
   const first = defaultSettings(), second = defaultSettings();
   first.clustering.stopWords.push('local');
+  first.flow.branchRules.push({ name: 'feature/local', mode: 'pin' });
   assert.deepEqual(second.clustering.stopWords, []);
+  assert.deepEqual(second.flow.branchRules, []);
 });
 
 test('plaintext sharing deliberately includes the token and round-trips it', () => {
@@ -27,6 +29,64 @@ test('plaintext sharing deliberately includes the token and round-trips it', () 
   assert.ok(text.includes(secret));
   assert.equal(parseConfig(text).auth.token, secret);
   assert.deepEqual(parseConfig(text), validateConfig(value));
+});
+
+test('active focus is enabled for older settings and preserves an explicit shared choice', () => {
+  const older = { compressed: true, yaw: -18, pitch: 34, zoom: 100 };
+  assert.equal(validateSettings({ flow: older }).flow.focusActive, true);
+  assert.equal(parseConfig(JSON.stringify({ ...base(), flow: older })).flow.focusActive, true);
+  const fullHistory = { ...base(), flow: { ...older, focusActive: false } };
+  assert.equal(parseConfig(serializeConfig(fullHistory)).flow.focusActive, false);
+  for (const invalid of ['false', 0, null]) assert.throws(() => validateSettings({ flow: { focusActive: invalid } }), ConfigError);
+});
+
+test('branch attention settings survive sharing while older configurations get fresh defaults', () => {
+  const older = validateSettings({ flow: { compressed: true, focusActive: true } });
+  assert.equal(older.flow.inactiveDays, 7);
+  assert.equal(older.flow.autoHideInactive, true);
+  assert.deepEqual(older.flow.branchRules, []);
+  const rules = [{ name: 'release/长期维护', mode: 'pin' }, { name: 'experiment/paused', mode: 'snooze', sha: 'a'.repeat(40) }];
+  const source = { ...base(), flow: { ...base().flow, autoHideInactive: false, inactiveDays: 14, branchRules: rules } };
+  const parsed = parseConfig(serializeConfig(source));
+  assert.equal(parsed.flow.inactiveDays, 14);
+  assert.equal(parsed.flow.autoHideInactive, false);
+  assert.deepEqual(parsed.flow.branchRules, rules);
+  parsed.flow.branchRules[0].name = 'edited/copy';
+  assert.equal(rules[0].name, 'release/长期维护');
+  assert.equal(validateSettings({ flow: { inactiveDays: 0 } }).flow.inactiveDays, 0);
+});
+
+test('branch attention rejects ambiguous rules and unbounded or malformed values', () => {
+  const invalidRules = [
+    null, {}, Array(501).fill({ name: 'a', mode: 'pin' }),
+    [{ name: '', mode: 'pin' }], [{ name: 'bad\nbranch', mode: 'pin' }],
+    [{ name: 'a'.repeat(513), mode: 'pin' }], [{ name: 'a', mode: 'delete' }],
+    [{ name: 'a', mode: 'snooze', sha: 'short' }], [{ name: 'a', mode: 'snooze', sha: 123 }],
+    [{ name: 'a', mode: 'pin', sha: 'b'.repeat(40) }],
+    [{ name: 'a', mode: 'pin', repo: 'unrelated/repo' }],
+    [{ name: 'a', mode: 'pin' }, { name: 'a', mode: 'snooze', sha: 'b'.repeat(40) }],
+  ];
+  for (const branchRules of invalidRules) assert.throws(() => validateSettings({ flow: { branchRules } }), ConfigError);
+  for (const inactiveDays of ['7', -1, 2, null, Infinity]) assert.throws(() => validateSettings({ flow: { inactiveDays } }), ConfigError);
+  for (const autoHideInactive of ['false', 0, null]) assert.throws(() => validateSettings({ flow: { autoHideInactive } }), ConfigError);
+  let invoked = false;
+  const rule = { name: 'safe/name', mode: 'snooze' };
+  Object.defineProperty(rule, 'sha', { enumerable: true, get() { invoked = true; return 'b'.repeat(40); } });
+  assert.throws(() => validateSettings({ flow: { branchRules: [rule] } }), ConfigError);
+  assert.equal(invoked, false);
+});
+
+test('browser display preferences are bounded and cannot contain repository rules or credentials', () => {
+  const preference = { version: 1, compressed: false, focusActive: false, autoHideInactive: false, inactiveDays: 14 };
+  assert.deepEqual(validateDisplayPreferences(preference), preference);
+  assert.equal(validateDisplayPreferences({ version: 1 }).autoHideInactive, true);
+  assert.equal(validateDisplayPreferences({ version: 1 }).inactiveDays, 7);
+  for (const forbidden of [{ repo: 'fixture/private' }, { token: secret }, { branchRules: [] }, { password }, { unknown: true }]) {
+    assert.throws(() => validateDisplayPreferences({ ...preference, ...forbidden }), ConfigError);
+  }
+  assert.throws(() => validateDisplayPreferences({ ...preference, version: 2 }), ConfigError);
+  assert.throws(() => validateDisplayPreferences({ ...preference, inactiveDays: '7' }), ConfigError);
+  assert.throws(() => validateDisplayPreferences({ ...preference, autoHideInactive: 'false' }), ConfigError);
 });
 
 test('password-protected sharing preserves the core vault and requires its password', async () => {

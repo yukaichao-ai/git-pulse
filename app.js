@@ -3,6 +3,7 @@ import { createGitHubClient, listBranches, retryDelay, abortError } from './api.
 import { clusterBranches } from './lexical.js';
 import { createFlowView } from './flow.js';
 import { createConnectionsUI } from './connections.js';
+import { validateDisplayPreferences, VIEW_PREFERENCES_KEY } from './config.js';
 
 const $ = id => document.getElementById(id);
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -10,6 +11,10 @@ let connectionsUI = null;
 let viewMode = '3d';
 let preferredRepo = '';
 let clusteringPreferences = { maxGroups: 10, stopWords: [] };
+let applyingSettings = false;
+let attentionSignature = '';
+let displayPreferenceSignature = '';
+let canSaveDisplayPreferences = true;
 
 function freshState() {
   return {
@@ -22,11 +27,59 @@ function freshState() {
   };
 }
 const state = { ...freshState(), session: 0 };
-const flowView = createFlowView($('flowViewport'), { onSelect: sha => {
-  if (!state.nodes.has(sha)) return;
-  state.selected = sha;
-  renderDetail();
-} });
+const flowView = createFlowView($('flowViewport'), {
+  onSelect: sha => {
+    if (!state.nodes.has(sha)) return;
+    state.selected = sha;
+    setInspector(true);
+    renderDetail();
+  },
+  onStateChange: snapshot => {
+    rememberDisplayPreferenceChange();
+    if (!applyingSettings && state.client && !state.authConnecting) {
+      const { focusActive, autoHideInactive, inactiveDays, branchRules, compressed } = flowView.getSettings();
+      const signature = JSON.stringify([state.repo, focusActive, autoHideInactive, inactiveDays, branchRules, compressed]);
+      if (signature !== attentionSignature) {
+        if (connectionsUI?.saveCurrentSettings(currentSettings())) attentionSignature = signature;
+      }
+    }
+    // A focus window can move past the previous selection after a merge.
+    // Keep the inspector aligned with the node actually shown in that window.
+    if (typeof snapshot.selected !== 'string' || snapshot.selected === state.selected) return;
+    if (snapshot.selected && !state.nodes.has(snapshot.selected)) return;
+    state.selected = snapshot.selected;
+    renderDetail();
+  },
+});
+
+function setInspector(open) {
+  document.body.dataset.inspector = String(open);
+  $('inspectorToggle')?.setAttribute('aria-expanded', String(open));
+}
+
+function displayPreferences() {
+  const { compressed, focusActive, autoHideInactive, inactiveDays } = flowView.getSettings();
+  return validateDisplayPreferences({ version: 1, compressed, focusActive, autoHideInactive, inactiveDays });
+}
+function loadDisplayPreferences() {
+  try {
+    const raw = window.localStorage.getItem(VIEW_PREFERENCES_KEY);
+    if (raw !== null) {
+      if (raw.length > 4096) throw new Error('Invalid display preferences');
+      const { version, ...preferences } = validateDisplayPreferences(JSON.parse(raw));
+      flowView.setView(preferences);
+    }
+  } catch { canSaveDisplayPreferences = false; }
+  displayPreferenceSignature = JSON.stringify(displayPreferences());
+}
+function rememberDisplayPreferenceChange() {
+  const signature = JSON.stringify(displayPreferences());
+  if (signature === displayPreferenceSignature) return;
+  displayPreferenceSignature = signature;
+  if (applyingSettings || !canSaveDisplayPreferences) return;
+  try { window.localStorage.setItem(VIEW_PREFERENCES_KEY, signature); }
+  catch { canSaveDisplayPreferences = false; }
+}
 
 function updateClusters() {
   const key = JSON.stringify([state.repo, state.main, [...state.refs], state.nodes.size, clusteringPreferences]);
@@ -77,7 +130,9 @@ function clearAuthFields() {
   $('password').value = '';
 }
 function reset({ invalidateAuth = true, clearCredentials = true } = {}) {
+  setInspector(false);
   flowView.reset();
+  attentionSignature = '';
   state.controller?.abort();
   clearTimeout(state.timer);
   clearTimeout(state.demoTimer);
@@ -286,7 +341,7 @@ function renderControls() {
 function renderGroups() {
   const query = $('branchSearch').value.trim().toLowerCase();
   const groups = (state.clusters?.groups || []).map(group => ({ ...group, branches: group.branches.filter(branch => branch.name.toLowerCase().includes(query)) }));
-  $('groupMethod').textContent = state.refs.size ? `词语聚类 · ${groups.filter(group => group.branches.length && group.id !== 'main').length} 组` : '按仓库词语自动归组';
+  $('groupMethod').textContent = state.refs.size ? '按词语聚类' : '按仓库词语自动归组';
   const fragment = document.createDocumentFragment();
   let count = 0;
   for (const { id: key, label: name, color, keywords = [], branches } of groups) {
@@ -300,7 +355,7 @@ function renderGroups() {
     const dot = html('i', 'dot');
     dot.style.setProperty('--dot', color);
     button.setAttribute('aria-expanded', String(state.expanded.has(key) || Boolean(query)));
-    button.append(dot, html('span', '', name), html('span', 'count', fmt(branches.length) + (state.expanded.has(key) ? ' ▾' : ' ▸')));
+    button.append(dot, html('span', '', name), html('span', 'count', state.expanded.has(key) ? '⌄' : '›'));
     button.onclick = () => {
       state.filter = key;
       state.branch = '';
@@ -351,11 +406,12 @@ function currentOrder() {
 function renderGraph() {
   const active = connected();
   const spatial = active && viewMode !== 'history';
+  document.body.classList.toggle('spatial-view', spatial);
   $('flowViewport').hidden = !spatial;
   $('graphViewport').hidden = spatial;
   document.body.dataset.view = viewMode;
   for (const [id, mode] of [['view3d', '3d'], ['view2d', '2d'], ['viewHistory', 'history']]) $(id).setAttribute('aria-pressed', String(viewMode === mode));
-  $('graphTitle').textContent = viewMode === 'history' ? '提交明细' : viewMode === '2d' ? '平面汇合' : '立体汇合';
+  $('graphTitle').textContent = viewMode === 'history' ? '提交明细' : '开发现场';
   $('empty').hidden = active;
   $('graph').hidden = !active;
   if (!active) {
@@ -599,7 +655,7 @@ function scheduleDemo() {
     let branch;
     if (demoStep % 5 === 4) {
       branch = 'main';
-      sha = demoNode('合并四路评审通过的工程变更', [demoMain, ...demoHeads.values()], 0, '模拟 · 集成工作流');
+      sha = demoNode('将评审通过的并行工作汇入主线', [demoMain, ...demoHeads.values()], 0, '模拟 · 集成工作流');
       demoMain = sha;
       demoHeads.clear();
       rememberEvent('模拟合并', branch, sha);
@@ -607,7 +663,7 @@ function scheduleDemo() {
       const group = demoGroups[demoStep % 5];
       branch = `demo/live-${group}`;
       const messages = { cam: 'CAM · 更新差分布线检查点', disp: 'DISP · 完成显示接口局部逃线', eth: 'ETH · 更新网络接口时序约束', power: 'POWER · 优化电源去耦布局' };
-      sha = demoNode(messages[group], [demoMain], 0, `模拟 · ${group.toUpperCase()} 工作流`);
+      sha = demoNode(messages[group], [demoHeads.get(group) || demoMain], 0, `模拟 · ${group.toUpperCase()} 工作流`);
       demoHeads.set(group, sha);
       rememberEvent('模拟提交', branch, sha);
     }
@@ -632,6 +688,7 @@ function demo() {
   $('subtitle').textContent = '模拟演示 · 四路并行工作流 · 不代表任何真实仓库或模型状态';
   status('模拟演示 · 自动更新', 'warn');
   let main = demoNode('建立硬件工程基线', [], 95, '模拟 · 集成工作流');
+  let storageBase = main;
   for (let round = 1; round <= 5; round++) {
     const minutes = 88 - round * 14;
     const heads = demoGroups.map((group, index) => {
@@ -643,10 +700,18 @@ function demo() {
     });
     main = demoNode(`R${round} · 合并摄像头与显示工作流`, [main, heads[0], heads[1]], minutes - 5, '模拟 · 集成工作流');
     main = demoNode(`R${round} · 合并网络与电源工作流`, [main, heads[2], heads[3]], minutes - 7, '模拟 · 集成工作流');
+    if (round === 4) storageBase = main;
   }
   state.refs.set('main', main);
-  const memory = demoNode('MEM · 存储接口独立评审分支', [main], 3, '模拟 · 存储工作流');
+  const memory = demoNode('MEM · 存储接口等待集成评审', [storageBase], 3, '模拟 · 存储工作流');
   state.refs.set('demo/storage', memory);
+  demoHeads.set('storage', memory);
+  const initialWork = { cam: '相机接口的差分布线', disp: '显示接口的逃线检查', eth: '网络链路的时序约束', power: '电源布局的去耦优化' };
+  for (const group of demoGroups) {
+    let head = main;
+    for (let step = 0; step < 2; step++) head = demoNode(`${group.toUpperCase()} · ${initialWork[group]}`, [head], 2 - step, `模拟 · ${group.toUpperCase()} 工作流`);
+    demoHeads.set(group, head); state.refs.set(`demo/live-${group}`, head);
+  }
   state.selected = main;
   state.quota = 'API — · 模拟数据';
   state.expanded = new Set(['main']);
@@ -668,7 +733,11 @@ function applySettings(settings) {
   viewMode = settings.view;
   $('interval').value = String(settings.interval);
   clusteringPreferences = { maxGroups: settings.clustering.maxGroups, stopWords: [...settings.clustering.stopWords] };
-  flowView.setView({ ...settings.flow, mode: viewMode === 'history' ? '3d' : viewMode });
+  applyingSettings = true;
+  try { flowView.setView({ ...settings.flow, mode: viewMode === 'history' ? '3d' : viewMode }); }
+  finally { applyingSettings = false; }
+  attentionSignature = JSON.stringify([state.repo, settings.flow.focusActive, settings.flow.autoHideInactive, settings.flow.inactiveDays, settings.flow.branchRules, settings.flow.compressed]);
+  displayPreferenceSignature = JSON.stringify(displayPreferences());
   state.clusterKey = '';
   state.graphSignature = '';
   render();
@@ -692,6 +761,7 @@ for (const [id, mode] of [['view3d', '3d'], ['view2d', '2d'], ['viewHistory', 'h
 };
 $('lock').onclick = () => reset();
 $('refresh').onclick = () => sync(state.session, true);
+$('inspectorToggle').onclick = () => setInspector(document.body.dataset.inspector !== 'true');
 $('demo').onclick = demo;
 $('branchSearch').oninput = renderGroups;
 $('all').onclick = () => {
@@ -718,5 +788,6 @@ window.addEventListener('pagehide', () => {
   state.session++;
 });
 window.addEventListener('pageshow', event => { if (event.persisted) reset(); });
+loadDisplayPreferences();
 render();
 if (new URLSearchParams(location.search).get('demo') === '1') demo();

@@ -227,7 +227,7 @@ document.addEventListener('keydown', event => {
   const expanded = graphPanel?.classList.contains('is-expanded');
   const modalOpen = Boolean(document.querySelector('dialog[open]'));
   if (event.key === 'Escape' && expanded && !modalOpen && !event.defaultPrevented) {
-    const openMenu = [...graphPanel.querySelectorAll('details[open]')].at(-1);
+    const openMenu = [...graphPanel.querySelectorAll('details[open]')].filter(menu => menu.getClientRects().length).at(-1);
     event.preventDefault();
     if (openMenu) {
       openMenu.open = false;

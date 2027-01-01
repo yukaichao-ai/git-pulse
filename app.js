@@ -31,6 +31,7 @@ function freshState() {
     cache: null, coordinator: null, snapshotVersion: 0, cacheLoaded: false, cacheNotice: '',
     idleRounds: 0, rate: {}, metadataETag: '', isPrivate: true, accessVerified: false,
     pendingHistory: 0, manualAfter: 0, controlTimer: null, lastError: null,
+    sharedPending: false,
   };
 }
 const state = { ...freshState(), session: 0 };
@@ -195,7 +196,11 @@ function adoptSnapshot(snapshot, { initial = false } = {}) {
   if (!snapshot || snapshot.repo.toLowerCase() !== state.repo.toLowerCase() || snapshot.updatedAt <= state.snapshotVersion) return false;
   const previous = state.refs;
   const unseen = new Set(snapshot.refs.filter(([name, sha]) => previous.get(name) !== sha && !state.nodes.has(sha)).map(([, sha]) => sha));
-  for (const node of snapshot.nodes) state.nodes.set(node.sha, node);
+  for (const node of snapshot.nodes) {
+    state.nodes.set(node.sha, node);
+    state.failed.delete(node.sha);
+    state.failedAt.delete(node.sha);
+  }
   state.pages = new Map(snapshot.pages);
   state.main = snapshot.main;
   state.metadataETag = snapshot.repoETag || state.metadataETag;
@@ -225,8 +230,10 @@ async function persistSnapshot(id) {
 }
 async function acceptSharedSnapshot(id) {
   if (id !== state.session || state.busy || state.authConnecting || state.paused || !state.client) return;
+  state.sharedPending = false;
   const snapshot = await state.cache?.load();
   assertSession(id);
+  if (state.busy || state.authConnecting || state.paused) { state.sharedPending = true; return; }
   if (!snapshot || !adoptSnapshot(snapshot)) return;
   status('已连接 · 共享本地同步结果', 'live');
   render();
@@ -391,6 +398,7 @@ async function sync(id = state.session, manual = false, { connecting = false } =
       state.busy = false;
       renderControls();
       schedule(delay);
+      if (state.sharedPending) void acceptSharedSnapshot(id).catch(() => {});
     }
   }
 }
@@ -435,7 +443,11 @@ async function connect(repo, token = '') {
     }
     state.coordinator = createSyncCoordinator({
       key: cache.key, readCache: () => cache.load(),
-      onUpdate: () => { void acceptSharedSnapshot(id).catch(() => {}); },
+      onUpdate: () => {
+        if (id !== state.session) return;
+        state.sharedPending = true;
+        void acceptSharedSnapshot(id).catch(() => {});
+      },
     });
     state.authConnecting = false;
     await sync(id, false, { connecting: true });
@@ -766,7 +778,12 @@ async function more() {
     status('历史加载暂停', 'warn');
     $('graphHint').textContent = error.message;
   } finally {
-    if (id === state.session) { state.busy = false; renderControls(); schedule(delay); }
+    if (id === state.session) {
+      state.busy = false;
+      renderControls();
+      schedule(delay);
+      if (state.sharedPending) void acceptSharedSnapshot(id).catch(() => {});
+    }
   }
 }
 

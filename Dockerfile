@@ -4,7 +4,7 @@ FROM ${NGINX_IMAGE}
 
 LABEL org.opencontainers.image.title="Git Pulse" \
       org.opencontainers.image.description="Animated, browser-authenticated GitHub branch monitor" \
-      org.opencontainers.image.version="0.5.0" \
+      org.opencontainers.image.version="0.5.1" \
       org.opencontainers.image.source="https://github.com/yukaichao-ai/git-pulse"
 
 # The context is an allowlist: no tests, credentials or project snapshots.

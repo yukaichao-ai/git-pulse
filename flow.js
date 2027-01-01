@@ -687,8 +687,8 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
     return { x, y: y * Math.sin(b) - point.z * Math.cos(b), depth: y * Math.cos(b) + point.z * Math.sin(b) };
   }
   function camera() {
-    const width = Math.max(280, stage.clientWidth || 700);
-    const height = Math.max(260, stage.clientHeight || 430);
+    const width = Math.max(1, stage.clientWidth || 700);
+    const height = Math.max(1, stage.clientHeight || 430);
     scene.setAttribute('viewBox', `0 0 ${width} ${height}`);
     const cameraPoints = [...world.positions.values()];
     for (const { edge } of edgePaths) if (edge.missing || edge.windowed || edge.focusHidden || !world.positions.has(edge.to)) {
@@ -699,7 +699,8 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
     const xs = raw.map(point => point.x), ys = raw.map(point => point.y);
     const minX = Math.min(-140, ...xs), maxX = Math.max(140, ...xs);
     const minY = Math.min(-80, ...ys), maxY = Math.max(80, ...ys);
-    const scale = Math.min((width - 150) / Math.max(380, maxX - minX), (height - 150) / Math.max(230, maxY - minY)) * zoom / 100;
+    const paddingX = Math.min(150, width * .45), paddingY = Math.min(150, height * .45);
+    const scale = Math.min((width - paddingX) / Math.max(380, maxX - minX), (height - paddingY) / Math.max(230, maxY - minY)) * zoom / 100;
     projectionBounds = { width, height, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2, scale };
     return projectionBounds;
   }

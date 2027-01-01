@@ -155,36 +155,92 @@ if (detail) {
 
 const graphPanel = document.querySelector('.graphpanel');
 const fullScreenButton = byId('fullscreen');
+const pageFullscreenButton = byId('pageFullscreen');
+let pageFullscreenRestore = null;
+
 function updateFullscreenLabel() {
-  const expanded = document.fullscreenElement === graphPanel || graphPanel?.classList.contains('is-expanded');
-  const label = expanded ? '退出全屏图谱' : '全屏查看提交图谱';
+  const native = document.fullscreenElement === graphPanel;
+  const label = native ? '退出浏览器全屏' : '浏览器全屏';
   fullScreenButton?.setAttribute('aria-label', label);
-  fullScreenButton?.setAttribute('aria-pressed', String(!!expanded));
+  fullScreenButton?.setAttribute('aria-pressed', String(native));
   if (fullScreenButton) fullScreenButton.title = label;
+  const expanded = graphPanel?.classList.contains('is-expanded') || false;
+  const pageLabel = expanded ? '退出网页全屏' : '网页全屏';
+  pageFullscreenButton?.setAttribute('aria-label', pageLabel);
+  pageFullscreenButton?.setAttribute('aria-pressed', String(expanded));
+  if (pageFullscreenButton) {
+    pageFullscreenButton.title = expanded ? '退出网页全屏（Esc）' : '让图谱铺满网页';
+    pageFullscreenButton.querySelector('span').textContent = pageLabel;
+    pageFullscreenButton.querySelector('use').setAttribute('href', expanded ? '#i-close' : '#i-maximize');
+  }
 }
+
+function setPageFullscreen(expanded) {
+  if (!graphPanel || expanded === graphPanel.classList.contains('is-expanded')) return;
+  if (expanded) {
+    const outside = [...document.querySelectorAll('.app-header, main > :not(.workspace), .workspace > .sidebar')];
+    pageFullscreenRestore = {
+      x: window.scrollX, y: window.scrollY, focus: document.activeElement,
+      inert: outside.map(element => [element, element.inert]),
+    };
+    outside.forEach(element => { element.inert = true; });
+  }
+  document.documentElement.classList.toggle('page-fullscreen', expanded);
+  body.classList.toggle('page-fullscreen', expanded);
+  graphPanel.classList.toggle('is-expanded', expanded);
+  updateFullscreenLabel();
+  if (!expanded && pageFullscreenRestore) {
+    const restore = pageFullscreenRestore;
+    pageFullscreenRestore = null;
+    restore.inert.forEach(([element, wasInert]) => { element.inert = wasInert; });
+    window.scrollTo({ left: restore.x, top: restore.y, behavior: 'instant' });
+    if (restore.focus?.isConnected) restore.focus.focus?.({ preventScroll: true });
+  }
+  // The existing ResizeObserver reprojects the same graph. No sync or reload.
+}
+
+function closeInspector() {
+  if (body.dataset.inspector !== 'true') return;
+  byId('inspectorToggle')?.click();
+  byId('inspectorToggle')?.focus({ preventScroll: true });
+}
+byId('closeInspector')?.addEventListener('click', closeInspector);
+pageFullscreenButton?.addEventListener('click', () => {
+  if (!document.fullscreenElement) setPageFullscreen(!graphPanel?.classList.contains('is-expanded'));
+});
 fullScreenButton?.addEventListener('click', async () => {
   if (!graphPanel) return;
   try {
     if (document.fullscreenElement === graphPanel) await document.exitFullscreen();
-    else if (graphPanel.classList.contains('is-expanded')) graphPanel.classList.remove('is-expanded');
-    else if (graphPanel.requestFullscreen) await graphPanel.requestFullscreen();
-    else graphPanel.classList.add('is-expanded');
+    else if (graphPanel.requestFullscreen) {
+      setPageFullscreen(false);
+      await graphPanel.requestFullscreen();
+    } else setPageFullscreen(!graphPanel.classList.contains('is-expanded'));
   } catch {
-    // Fullscreen can be disallowed by an embedding host. Keep the same useful layout.
-    graphPanel.classList.toggle('is-expanded');
+    // Embedded browsers may disallow native fullscreen; webpage mode still works.
+    setPageFullscreen(true);
   }
   updateFullscreenLabel();
 });
 document.addEventListener('fullscreenchange', updateFullscreenLabel);
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && graphPanel?.classList.contains('is-expanded')) {
-    graphPanel.classList.remove('is-expanded');
-    updateFullscreenLabel();
+  const expanded = graphPanel?.classList.contains('is-expanded');
+  const modalOpen = Boolean(document.querySelector('dialog[open]'));
+  if (event.key === 'Escape' && expanded && !modalOpen && !event.defaultPrevented) {
+    const openMenu = [...graphPanel.querySelectorAll('details[open]')].at(-1);
+    event.preventDefault();
+    if (openMenu) {
+      openMenu.open = false;
+      openMenu.querySelector('summary')?.focus({ preventScroll: true });
+    } else if (body.dataset.inspector === 'true') closeInspector();
+    else setPageFullscreen(false);
+    return;
   }
   const typing = event.target instanceof Element && (event.target.matches('input,textarea,select') || event.target.closest('[contenteditable="true"]'));
-  if (event.key === '/' && !typing && !byId('authDialog')?.open && !event.ctrlKey && !event.metaKey && !event.altKey) {
+  if (event.key === '/' && !typing && !expanded && !document.fullscreenElement && !modalOpen && !event.ctrlKey && !event.metaKey && !event.altKey) {
     event.preventDefault();
     byId('branchSearch')?.focus();
   }
 });
+updateFullscreenLabel();
 scheduleGraph();

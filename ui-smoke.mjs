@@ -537,6 +537,157 @@ try {
     assert.equal(await page.locator('#token').inputValue(), '');
     await showHistory(page);
   });
+  await check('Webpage fullscreen preserves the live graph, fills desktop and mobile viewports, and exits accessibly without requests', async () => {
+    const expanded = await fixtureContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+    configureAttentionFixture(expanded.api);
+    expanded.context.setDefaultTimeout(8000);
+    expanded.context.setDefaultNavigationTimeout(15000);
+    const full = expanded.page;
+    const toggle = full.locator('#pageFullscreen');
+    const graphState = () => full.locator('#flowViewport').evaluate(element => ({
+      yaw: element.dataset.yaw, zoom: element.dataset.zoom,
+      selected: element.querySelector('.flow-node.is-selected')?.dataset.sha,
+      nodes: [...element.querySelectorAll('.flow-node')].map(node => node.dataset.sha).sort(),
+      edges: element.querySelectorAll('.flow-edge').length,
+    }));
+    const assertVisibleBounds = async (locator, label, hitTarget = false) => {
+      const bounds = await locator.evaluate(element => {
+        const { left, top, right, bottom, width, height } = element.getBoundingClientRect();
+        return { left, top, right, bottom, width, height, viewportWidth: innerWidth, viewportHeight: innerHeight,
+          reachable: element.contains(document.elementFromPoint(left + width / 2, top + height / 2)) };
+      });
+      assert.ok(bounds.width > 0 && bounds.height > 0 && bounds.left >= -1 && bounds.top >= -1 &&
+        bounds.right <= bounds.viewportWidth + 1 && bounds.bottom <= bounds.viewportHeight + 1,
+      `${label} must remain inside the viewport: ${JSON.stringify(bounds)}`);
+      if (hitTarget) assert.equal(bounds.reachable, true, `${label} must not be clipped or covered`);
+      return bounds;
+    };
+    const assertExpandedLayout = async () => {
+      await full.waitForFunction(() => {
+        const stage = document.querySelector('#flowViewport .flow-stage');
+        const viewBox = document.querySelector('#flowViewport .flow-scene')?.viewBox.baseVal;
+        return stage?.clientWidth > 0 && stage?.clientHeight > 0 && viewBox &&
+          Math.abs(viewBox.width - stage.clientWidth) <= 1 && Math.abs(viewBox.height - stage.clientHeight) <= 1;
+      });
+      const panel = await assertVisibleBounds(full.locator('.graphpanel'), 'expanded graph panel');
+      assert.ok(Math.abs(panel.left) <= 1 && Math.abs(panel.top) <= 1 &&
+        Math.abs(panel.width - panel.viewportWidth) <= 1 && Math.abs(panel.height - panel.viewportHeight) <= 1,
+      `webpage fullscreen must fill the viewport: ${JSON.stringify(panel)}`);
+      await assertVisibleBounds(toggle, 'webpage fullscreen exit', true);
+      await assertVisibleBounds(full.locator('#flowViewport .flow-stage'), 'flow canvas');
+      await assertVisibleBounds(full.locator('#flowViewport .flow-node.is-selected .flow-node-dot'), 'selected node');
+      assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+      assert.equal((await toggle.innerText()).trim(), '退出网页全屏');
+      assert.equal(await full.locator('body.page-fullscreen .graphpanel.is-expanded').count(), 1);
+      assert.equal(await full.evaluate(() => document.fullscreenElement === null), true,
+        'webpage fullscreen must keep browser chrome rather than invoke native fullscreen');
+    };
+    try {
+      await full.goto(base, { waitUntil: 'networkidle' });
+      await connectFixture(full, { save: false, count: 8 });
+      await full.waitForFunction(() => document.body.dataset.busy === 'false');
+      await full.locator('#pause').click();
+      assert.equal(await full.locator('body').getAttribute('data-paused'), 'true');
+      const requestsBefore = expanded.api.requests.length;
+      const options = await openViewOptions(full);
+      await options.locator('input[aria-label="旋转视角"]').press('ArrowRight');
+      await options.locator('input[aria-label="缩放"]').press('ArrowRight');
+      await closeFlowPanels(full);
+      await full.locator(`#flowViewport .flow-node[data-sha="${sha(5)}"]`).click();
+      await full.locator('#inspectorToggle').click();
+      await toggle.focus();
+      const scrollBefore = await full.evaluate(() => {
+        window.scrollTo({ top: Math.min(80, document.documentElement.scrollHeight - innerHeight), behavior: 'instant' });
+        return { x: scrollX, y: scrollY };
+      });
+      assert.ok(scrollBefore.y > 0, 'the fixture must exercise restoration from a genuinely scrolled page');
+      const initialState = await graphState();
+      await toggle.click();
+      await assertExpandedLayout();
+      assert.deepEqual(await graphState(), initialState, 'expanding must preserve selected commit, camera and graph topology');
+      assert.equal(await full.locator('#fullscreen').isVisible(), true, 'native fullscreen remains a separate action');
+      assert.equal(await full.locator('#branchSearch').evaluate(element => Boolean(element.closest('[inert]'))), true);
+      const lockedScroll = await full.evaluate(() => ({ x: scrollX, y: scrollY }));
+      await full.locator('#flowViewport .flow-stage').hover();
+      await full.mouse.wheel(0, 500);
+      await toggle.focus();
+      await full.keyboard.press('/');
+      assert.equal(await full.evaluate(() => document.activeElement?.id), 'pageFullscreen',
+        'the hidden sidebar search shortcut must not steal focus');
+      assert.deepEqual(await full.evaluate(() => ({ x: scrollX, y: scrollY })), lockedScroll,
+        'scrolling the graph must not move the background page');
+
+      await full.locator('#view2d').click();
+      await full.waitForFunction(() => document.querySelector('#flowViewport')?.dataset.mode === '2d');
+      await assertExpandedLayout();
+      assert.deepEqual(await graphState(), initialState, 'the flat view must retain camera settings, selection and topology');
+      await showHistory(full);
+      await assertVisibleBounds(full.locator('#graphViewport'), 'commit history viewport');
+      assert.equal(await full.locator('.commitrow.selected').getAttribute('data-sha'), initialState.selected);
+      assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+      await full.locator('#view3d').click();
+      await full.waitForFunction(() => document.querySelector('#flowViewport')?.dataset.mode === '3d');
+      await assertExpandedLayout();
+      assert.deepEqual(await graphState(), initialState, 'returning from history must preserve the original graph and camera');
+      await capture(full, 'web-fullscreen.png', 'Webpage fullscreen with synthetic repository data at 1440 by 900; browser fullscreen is inactive');
+
+      const menu = await openViewOptions(full);
+      await full.keyboard.press('Escape');
+      assert.equal(await menu.evaluate(element => element.open), false, 'Escape closes the open display menu first');
+      assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+      await full.locator('#flowViewport .flow-node.is-selected').click();
+      assert.equal(await full.locator('#detail').isVisible(), true);
+      await assertVisibleBounds(full.locator('.details'), 'node details overlay');
+      await assertVisibleBounds(full.locator('#closeInspector'), 'node details close button', true);
+      await full.locator('#closeInspector').click();
+      assert.equal(await full.locator('#detail').isVisible(), false);
+      await full.locator('#inspectorToggle').click();
+      await full.keyboard.press('Escape');
+      assert.equal(await full.locator('#detail').isVisible(), false, 'Escape closes node details before leaving webpage fullscreen');
+      assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+      await full.keyboard.press('Escape');
+      assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+      assert.equal((await toggle.innerText()).trim(), '网页全屏');
+      assert.equal(await full.locator('body.page-fullscreen, .graphpanel.is-expanded').count(), 0);
+      assert.equal(await full.evaluate(() => document.activeElement?.id), 'pageFullscreen');
+      assert.deepEqual(await full.evaluate(() => ({ x: scrollX, y: scrollY })), scrollBefore,
+        'leaving webpage fullscreen must restore the original scroll position');
+      assert.equal(await full.locator('#branchSearch').evaluate(element => Boolean(element.closest('[inert]'))), false);
+
+      for (const viewport of [{ width: 390, height: 844 }, { width: 844, height: 390 }]) {
+        await full.setViewportSize(viewport);
+        await toggle.click();
+        await assertExpandedLayout();
+        const mobileOptions = await openViewOptions(full);
+        await assertVisibleBounds(mobileOptions.locator('.flow-view-options-body'), 'mobile display menu');
+        await mobileOptions.locator('.flow-fit').scrollIntoViewIfNeeded();
+        await assertVisibleBounds(mobileOptions.locator('.flow-fit'), 'display menu final action', true);
+        const attention = await openBranchAttention(full);
+        const attentionBody = attention.locator('.flow-attention-body');
+        await assertVisibleBounds(attentionBody, 'mobile branch management menu');
+        const lastAction = attention.locator('.flow-attention-actions button').last();
+        await lastAction.scrollIntoViewIfNeeded();
+        await assertVisibleBounds(lastAction, 'branch menu final action after scrolling', true);
+        const scrollers = await attentionBody.evaluate(element => [element, element.querySelector('.flow-attention-list')]
+          .filter(Boolean).map(item => ({ overflow: getComputedStyle(item).overflowY,
+            hasOverflow: item.scrollHeight > item.clientHeight + 1, scrollTop: item.scrollTop })));
+        for (const scroller of scrollers.filter(item => item.hasOverflow)) {
+          assert.match(scroller.overflow, /auto|scroll/, 'overflowing menu content must remain scrollable');
+        }
+        if (scrollers.some(item => item.hasOverflow)) assert.ok(scrollers.some(item => item.scrollTop > 0),
+          'reaching the final branch action must scroll the overflowing menu');
+        await full.keyboard.press('Escape');
+        assert.equal(await attention.evaluate(element => element.open), false);
+        assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+        await toggle.click();
+        assert.equal(await toggle.getAttribute('aria-pressed'), 'false', 'the exit button must work on both mobile orientations');
+        assert.equal(await full.locator('body.page-fullscreen, .graphpanel.is-expanded').count(), 0);
+        assert.equal(await full.evaluate(() => document.activeElement?.id), 'pageFullscreen');
+      }
+      assert.equal(expanded.api.requests.length, requestsBefore,
+        'fullscreen, resizing, view switches, menus and node details must reuse loaded data without additional GitHub requests');
+    } finally { await expanded.context.close(); }
+  });
   await check('Remote commit text is escaped and cannot inject markup', async () => {
     await page.locator('.commitrow').filter({ hasText: '<img src=x' }).click();
     assert.match(await page.locator('#detail').innerText(), /<img src=x/);

@@ -1,9 +1,11 @@
 import { validRepo, normalize, ancestry, topo, layout } from './core.js';
-import { createGitHubClient, listBranches, retryDelay, abortError } from './api.js';
+import { createGitHubClient, listBranches, readCommitWindow, retryDelay, abortError } from './api.js';
 import { clusterBranches } from './lexical.js';
 import { createFlowView } from './flow.js';
 import { createConnectionsUI } from './connections.js';
 import { validateDisplayPreferences, VIEW_PREFERENCES_KEY } from './config.js';
+import { openRepositoryCache } from './cache.js';
+import { pollingDelay, createSyncCoordinator } from './sync.js';
 
 const $ = id => document.getElementById(id);
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -15,6 +17,8 @@ let applyingSettings = false;
 let attentionSignature = '';
 let displayPreferenceSignature = '';
 let canSaveDisplayPreferences = true;
+const HISTORY_REQUEST_BUDGET = 6;
+const MANUAL_COOLDOWN = 3000;
 
 function freshState() {
   return {
@@ -24,6 +28,9 @@ function freshState() {
     initial: false, hydrated: false, failed: new Set(), failedAt: new Map(), expanded: new Set(['main']), arrivals: new Set(),
     failureCount: 0, nextAllowedAt: 0, minPoll: 0, authConnecting: false, historyTrimmed: false, graphSignature: '', graphHint: '',
     clusters: null, clusterKey: '',
+    cache: null, coordinator: null, snapshotVersion: 0, cacheLoaded: false, cacheNotice: '',
+    idleRounds: 0, rate: {}, metadataETag: '', isPrivate: true, accessVerified: false,
+    pendingHistory: 0, manualAfter: 0, controlTimer: null, lastError: null,
   };
 }
 const state = { ...freshState(), session: 0 };
@@ -134,8 +141,11 @@ function reset({ invalidateAuth = true, clearCredentials = true } = {}) {
   flowView.reset();
   attentionSignature = '';
   state.controller?.abort();
+  state.coordinator?.close();
+  state.cache?.close();
   clearTimeout(state.timer);
   clearTimeout(state.demoTimer);
+  clearTimeout(state.controlTimer);
   const session = state.session + 1;
   Object.assign(state, freshState(), { session });
   if (invalidateAuth) connectionsUI?.lock();
@@ -150,20 +160,86 @@ function reset({ invalidateAuth = true, clearCredentials = true } = {}) {
 
 function pollInterval() {
   const selected = Math.max(15, Number($('interval').value) || 15) * 1000;
-  return Math.max(selected, state.minPoll, state.token ? 0 : 60000, document.hidden ? 60000 : 0);
+  return Math.max(state.minPoll, state.token ? 0 : 60000, pollingDelay({
+    baseInterval: selected, idleRounds: state.pendingHistory ? 0 : state.idleRounds,
+    hidden: document.hidden, online: navigator.onLine !== false,
+    remaining: state.rate.remaining, limit: state.rate.limit,
+  }));
 }
-function schedule(delay = pollInterval()) {
+function schedule(delay) {
   clearTimeout(state.timer);
   state.timer = null;
-  if (!state.client || state.paused || !Number.isFinite(delay)) return;
+  const interval = pollInterval();
+  if (!state.client || state.paused || !Number.isFinite(interval) || delay === Infinity) return;
   const id = state.session;
-  const wait = Math.max(delay, pollInterval(), state.nextAllowedAt - Date.now(), 0);
+  const elapsed = state.updated ? Math.max(0, Date.now() - state.updated.getTime()) : 0;
+  const wait = Math.max(delay || 0, interval - elapsed, state.nextAllowedAt - Date.now(), 1000);
   state.timer = setTimeout(() => sync(id), Math.min(wait, 2147483647));
 }
 function onRate(rate) {
+  state.rate = rate;
   if (rate.remaining !== null) state.quota = `API ${rate.remaining} / ${rate.limit ?? '?'}${state.token ? '' : ' · 匿名'}`;
   if (rate.pollInterval) state.minPoll = Math.max(state.minPoll, rate.pollInterval);
   $('quota').textContent = state.quota;
+}
+
+function cacheSnapshot() {
+  return {
+    repo: state.repo, main: state.main, private: state.isPrivate, repoETag: state.metadataETag,
+    refs: [...state.refs], nodes: [...state.nodes.values()], pages: [...state.pages],
+    checkedAt: state.updated?.getTime() || 0, updatedAt: Math.max(Date.now(), state.snapshotVersion + 1), idleRounds: state.idleRounds,
+    historyTrimmed: state.historyTrimmed,
+  };
+}
+function adoptSnapshot(snapshot, { initial = false } = {}) {
+  if (!snapshot || snapshot.repo.toLowerCase() !== state.repo.toLowerCase() || snapshot.updatedAt <= state.snapshotVersion) return false;
+  const previous = state.refs;
+  const unseen = new Set(snapshot.refs.filter(([name, sha]) => previous.get(name) !== sha && !state.nodes.has(sha)).map(([, sha]) => sha));
+  for (const node of snapshot.nodes) state.nodes.set(node.sha, node);
+  state.pages = new Map(snapshot.pages);
+  state.main = snapshot.main;
+  state.metadataETag = snapshot.repoETag || state.metadataETag;
+  state.isPrivate = snapshot.private;
+  if (initial) { state.refs = new Map(snapshot.refs); state.initial = true; }
+  else compareRefs(new Map(snapshot.refs));
+  if (!initial) for (const sha of unseen) if (state.nodes.has(sha)) state.arrivals.add(sha);
+  state.updated = snapshot.checkedAt ? new Date(snapshot.checkedAt) : null;
+  state.idleRounds = snapshot.idleRounds || 0;
+  state.snapshotVersion = snapshot.updatedAt;
+  state.historyTrimmed ||= Boolean(snapshot.historyTrimmed);
+  state.hydrated = true;
+  state.cacheLoaded = true;
+  state.pendingHistory = [...new Set(state.refs.values())].filter(sha => !state.nodes.has(sha)).length;
+  state.clusterKey = ''; state.graphSignature = '';
+  trimHistory();
+  return true;
+}
+async function persistSnapshot(id) {
+  assertSession(id);
+  const snapshot = cacheSnapshot();
+  await state.cache?.save(snapshot);
+  assertSession(id);
+  state.snapshotVersion = snapshot.updatedAt;
+  state.cacheNotice = '';
+  return snapshot;
+}
+async function acceptSharedSnapshot(id) {
+  if (id !== state.session || state.busy || state.authConnecting || state.paused || !state.client) return;
+  const snapshot = await state.cache?.load();
+  assertSession(id);
+  if (!snapshot || !adoptSnapshot(snapshot)) return;
+  status('已连接 · 共享本地同步结果', 'live');
+  render();
+  schedule();
+}
+function renderSyncPolicy() {
+  const label = $('syncPolicy');
+  if (!label) return;
+  if (!state.client) { label.textContent = '空闲时自动降低请求频率'; return; }
+  const interval = pollInterval();
+  const storage = state.cache?.persistent ? '本地历史缓存' : '当前页面缓存';
+  label.textContent = state.cacheNotice || (navigator.onLine === false ? `${storage} · 离线，等待网络恢复`
+    : `${storage} · ${state.paused ? '监控暂停' : `当前约 ${interval >= 60000 ? Math.round(interval / 60000) + ' 分钟' : Math.round(interval / 1000) + ' 秒'}检查`}${state.pendingHistory ? ' · 分批补取历史' : ''}`);
 }
 function rememberEvent(type, branch, sha) {
   state.events.unshift({ type, branch, sha, at: new Date().toISOString() });
@@ -187,12 +263,12 @@ function compareRefs(refs) {
   for (const sha of state.failed) if (!activeHeads.has(sha)) { state.failed.delete(sha); state.failedAt.delete(sha); }
   if (state.branch && !refs.has(state.branch)) state.branch = '';
 }
-async function fetchHistory(sha, id, depth = 35, receivedHeads = null) {
-  if (!/^[a-f0-9]{40,64}$/i.test(sha)) throw new Error('无法识别的提交 SHA');
-  const response = await state.client.request(`/commits?sha=${encodeURIComponent(sha)}&per_page=${depth}`);
+async function fetchHistory(sha, id, depth = 35, receivedHeads = null, options = {}) {
+  const response = await readCommitWindow(state.client, {
+    sha, known: state.nodes, depth, incremental: options.incremental || false, maxRequests: options.maxRequests || 1,
+  });
   assertSession(id);
-  if (!Array.isArray(response.data)) throw new Error('无法识别的提交历史');
-  for (const commit of response.data) {
+  for (const commit of response.commits) {
     if (!/^[a-f0-9]{40,64}$/i.test(commit.sha || '')) continue;
     const node = normalize(commit);
     // Only newly observed ref heads trigger live animation; historical backfill
@@ -202,6 +278,7 @@ async function fetchHistory(sha, id, depth = 35, receivedHeads = null) {
   }
   state.failed.delete(sha);
   state.failedAt.delete(sha);
+  return response.requests;
 }
 function trimHistory() {
   if (state.nodes.size <= 15000) return;
@@ -212,53 +289,93 @@ function trimHistory() {
   state.historyTrimmed = true;
 }
 
-async function sync(id = state.session, manual = false, preloadedRefs = null) {
+async function performSync(id, cached) {
+  assertSession(id);
+  if (cached) adoptSnapshot(cached, { initial: !state.initial });
+  const refs = await listBranches(state.client, state.pages);
+  assertSession(id);
+  state.accessVerified = true;
+  const previousRefs = new Map(state.refs);
+  compareRefs(refs);
+  const receivedHeads = new Set(state.hydrated ? [...refs].filter(([name, sha]) => previousRefs.get(name) !== sha && !state.nodes.has(sha)).map(([, sha]) => sha) : []);
+  const changedHeads = new Set([...refs].filter(([name, sha]) => previousRefs.has(name) && previousRefs.get(name) !== sha && state.nodes.has(previousRefs.get(name))).map(([, sha]) => sha));
+  const entries = [...refs].sort(([a, sa], [b, sb]) => {
+    const priority = (name, sha) => name === state.main ? 4 : name === state.branch ? 3 : changedHeads.has(sha) ? 2 : 1;
+    return priority(b, sb) - priority(a, sa) || b.localeCompare(a, undefined, { numeric: true });
+  });
+  const pending = [...new Set(entries.map(([, sha]) => sha))].filter(sha => (!state.nodes.has(sha) || state.failed.has(sha)) && Date.now() >= (state.failedAt.get(sha) || 0));
+  let requests = 0;
+  for (const sha of pending) {
+    assertSession(id);
+    if (requests >= HISTORY_REQUEST_BUDGET) break;
+    if (state.nodes.has(sha) && !state.failed.has(sha)) continue;
+    try {
+      requests += await fetchHistory(sha, id, refs.get(state.main) === sha ? 100 : 35, receivedHeads, {
+        incremental: changedHeads.has(sha), maxRequests: Math.min(3, HISTORY_REQUEST_BUDGET - requests),
+      });
+    } catch (error) {
+      if (error.name === 'AbortError' || ![404, 409].includes(error.http)) throw error;
+      requests += error.historyRequests || 1;
+      state.failed.add(sha);
+      state.failedAt.set(sha, Date.now() + 300000);
+    }
+    trimHistory();
+  }
+  assertSession(id);
+  state.pendingHistory = [...new Set(refs.values())].filter(sha => !state.nodes.has(sha) && !state.failed.has(sha)).length;
+  state.idleRounds = state.changes || requests || state.pendingHistory ? 0 : Math.min(20, state.idleRounds + 1);
+  state.hydrated = true;
+  state.updated = new Date();
+  state.failureCount = 0;
+  state.nextAllowedAt = 0;
+  state.lastError = null;
+  trimHistory();
+  return persistSnapshot(id);
+}
+
+async function sync(id = state.session, manual = false, { connecting = false } = {}) {
   if (!state.client || state.authConnecting || state.busy || id !== state.session || (state.paused && !manual)) return;
+  if (navigator.onLine === false) {
+    status('离线 · 保留当前视图', 'warn');
+    renderControls();
+    return;
+  }
   if (Date.now() < state.nextAllowedAt) {
     status('等待 GitHub 配额恢复', 'warn');
     schedule(state.nextAllowedAt - Date.now());
     return;
   }
+  if (manual && Date.now() < state.manualAfter) return;
+  if (manual) state.manualAfter = Date.now() + MANUAL_COOLDOWN;
   clearTimeout(state.timer);
   state.busy = true;
   status('正在同步', 'syncing');
   renderControls();
-  let delay = pollInterval();
+  let delay;
   try {
-    const refs = preloadedRefs || await listBranches(state.client, state.pages);
+    const result = await state.coordinator.run(({ cached }) => performSync(id, cached), {
+      manual, freshnessMs: pollInterval(), signal: state.controller.signal, waitForLock: connecting,
+    });
     assertSession(id);
-    const previousRefs = new Map(state.refs);
-    compareRefs(refs);
-    const receivedHeads = new Set(state.hydrated ? [...refs].filter(([name, sha]) => previousRefs.get(name) !== sha && !state.nodes.has(sha)).map(([, sha]) => sha) : []);
-    const entries = [...refs].sort(([a], [b]) => a === state.main ? -1 : b === state.main ? 1 : b.localeCompare(a, undefined, { numeric: true }));
-    const pending = [...new Set(entries.map(([, sha]) => sha))].filter(sha => (!state.nodes.has(sha) || state.failed.has(sha)) && Date.now() >= (state.failedAt.get(sha) || 0));
-    // Sequential reads avoid secondary limits and keep cancellation immediate.
-    let completed = 0;
-    for (const sha of pending) {
-      assertSession(id);
-      // A preceding history response may already contain this branch head.
-      if (state.nodes.has(sha) && !state.failed.has(sha)) { completed++; continue; }
-      try { await fetchHistory(sha, id, refs.get(state.main) === sha ? 100 : 35, receivedHeads); }
-      catch (error) {
-        if (error.name === 'AbortError' || ![404, 409].includes(error.http)) throw error;
-        state.failed.add(sha);
-        state.failedAt.set(sha, Date.now() + 300000);
-      }
-      if (++completed === 1 || completed % 5 === 0) {
-        status(`读取历史 ${completed} / ${pending.length}`, 'syncing');
-        render();
-      }
+    if (result.status === 'cached') {
+      adoptSnapshot(result.value, { initial: !state.initial });
+      // A fresh snapshot belongs to this exact repo + token and came from a
+      // completed branch check. New connections also verify repository access.
+      state.accessVerified = Boolean(result.value?.checkedAt);
     }
-    assertSession(id);
-    state.hydrated = true;
-    state.updated = new Date();
-    state.failureCount = 0;
-    state.nextAllowedAt = 0;
-    trimHistory();
-    status(state.paused ? '监控已暂停' : state.failed.size ? '部分历史未载入' : state.token ? '已连接 · 自动同步' : '公开仓库 · 匿名连接', state.paused || state.failed.size ? 'warn' : 'live');
+    if (result.status === 'skipped') {
+      delay = pollInterval();
+      status(result.reason === 'locked' ? '其他标签页正在同步' : '稍后同步 · 已合并重复请求', 'live');
+    } else {
+      status(state.paused ? '监控已暂停' : state.failed.size ? '部分历史未载入'
+        : state.pendingHistory ? '已连接 · 分批补取历史'
+        : result.status === 'cached' ? '已连接 · 复用本地同步结果'
+        : state.token ? '已连接 · 自动同步' : '公开仓库 · 匿名连接', state.paused || state.failed.size ? 'warn' : 'live');
+    }
     render();
   } catch (error) {
     if (id !== state.session || error.name === 'AbortError') return;
+    state.lastError = error;
     state.failureCount++;
     delay = retryDelay(error, { interval: pollInterval(), failures: state.failureCount });
     if (!Number.isFinite(delay)) {
@@ -266,7 +383,7 @@ async function sync(id = state.session, manual = false, preloadedRefs = null) {
       status(error.http === 401 ? '需要重新认证' : '读取已暂停', 'warn');
     } else {
       state.nextAllowedAt = Date.now() + delay;
-      status(error.rateLimited ? '等待配额恢复' : '连接中断 · 等待重试', 'warn');
+      status(error.rateLimited ? '等待配额恢复' : '连接中断 · 保留已加载视图', 'warn');
     }
     $('graphHint').textContent = error.message;
   } finally {
@@ -283,8 +400,6 @@ async function connect(repo, token = '') {
   if (!safeRepo) throw new Error('仓库应为 owner/repository');
   token = token.trim();
   if (token.length > 8192) throw new Error('Token 长度异常');
-  // Keep the form available for a failed connection retry. Never restore a
-  // captured credential later: closing or locking must clear it permanently.
   reset({ invalidateAuth: false, clearCredentials: false });
   const id = state.session;
   state.repo = decodeURIComponent(safeRepo);
@@ -295,23 +410,41 @@ async function connect(repo, token = '') {
     repo: state.repo, token, signal: state.controller.signal,
     isCurrent: () => id === state.session, onRate,
   });
-  status('正在验证连接', 'syncing');
+  status('正在读取缓存并验证连接', 'syncing');
   renderControls();
   try {
-    const response = await state.client.request();
+    const cache = await openRepositoryCache({ repo: state.repo, token });
+    if (id !== state.session) { cache.close(); throw abortError(); }
+    state.cache = cache;
+    const snapshot = await cache.load();
     assertSession(id);
-    state.main = response.data.default_branch || 'main';
-    // Confirm Contents permission before persisting credentials.
-    const refs = await listBranches(state.client, state.pages);
+    // A new connection verifies access before showing a restored private graph.
+    const response = await state.client.request('', snapshot?.repoETag || undefined);
     assertSession(id);
-    state.refs = refs;
-    state.initial = true;
+    if (snapshot) {
+      adoptSnapshot(snapshot, { initial: true });
+      $('repoTitle').textContent = state.repo;
+      $('subtitle').textContent = '已恢复本地历史缓存 · 正在检查远端变化';
+      status('已恢复缓存 · 正在检查变化', 'syncing');
+      render();
+    }
+    if (!response.unchanged) {
+      state.main = response.data.default_branch || 'main';
+      state.isPrivate = Boolean(response.data.private);
+      state.metadataETag = response.etag || '';
+    }
+    state.coordinator = createSyncCoordinator({
+      key: cache.key, readCache: () => cache.load(),
+      onUpdate: () => { void acceptSharedSnapshot(id).catch(() => {}); },
+    });
     state.authConnecting = false;
-    $('repoTitle').textContent = response.data.full_name || state.repo;
-    $('subtitle').textContent = `${response.data.private ? '私有仓库' : '公开仓库'} · ${token ? '浏览器独立认证' : '匿名只读连接'} · 数据直连 GitHub`;
-    render();
+    await sync(id, false, { connecting: true });
+    assertSession(id);
+    if (!state.accessVerified) throw state.lastError || new Error('尚未验证仓库读取权限，请检查网络后重试');
+    $('repoTitle').textContent = response.data?.full_name || state.repo;
+    $('subtitle').textContent = `${state.isPrivate ? '私有仓库' : '公开仓库'} · ${token ? '浏览器独立认证' : '匿名只读连接'} · 本地缓存与增量同步`;
     preferredRepo = state.repo;
-    void sync(id, false, refs);
+    render();
     return { repo: state.repo };
   } catch (error) {
     if (id === state.session) reset({ invalidateAuth: false, clearCredentials: false });
@@ -321,10 +454,10 @@ async function connect(repo, token = '') {
 
 function renderControls() {
   const active = connected();
-  $('refresh').disabled = !state.client || state.authConnecting || state.busy || Date.now() < state.nextAllowedAt;
+  $('refresh').disabled = !state.client || state.authConnecting || state.busy || navigator.onLine === false || Date.now() < state.nextAllowedAt || Date.now() < state.manualAfter;
   $('lock').disabled = false;
   $('all').disabled = !active;
-  $('more').disabled = !active || state.authConnecting || state.busy || Date.now() < state.nextAllowedAt;
+  $('more').disabled = !active || state.authConnecting || state.busy || Date.now() < state.nextAllowedAt || Date.now() < state.manualAfter;
   $('settings').textContent = active ? '连接设置' : '连接仓库';
   $('quota').textContent = state.quota;
   if ($('pause')) {
@@ -336,6 +469,14 @@ function renderControls() {
   document.body.dataset.mode = state.demo ? 'demo' : state.client ? 'live' : 'disconnected';
   document.body.dataset.paused = String(state.paused);
   document.body.dataset.busy = String(state.busy);
+  if ($('clearCache')) $('clearCache').disabled = !state.cache || state.authConnecting || state.busy;
+  renderSyncPolicy();
+  clearTimeout(state.controlTimer);
+  const unblockAt = Math.max(state.nextAllowedAt, state.manualAfter);
+  if (state.client && unblockAt > Date.now()) {
+    const id = state.session;
+    state.controlTimer = setTimeout(() => { if (id === state.session) renderControls(); }, Math.min(2147483647, unblockAt - Date.now() + 20));
+  }
 }
 
 function renderGroups() {
@@ -590,23 +731,32 @@ function render() {
 }
 
 async function more() {
-  if (state.busy || Date.now() < state.nextAllowedAt) return;
+  if (state.busy || Date.now() < Math.max(state.nextAllowedAt, state.manualAfter)) return;
   const order = currentOrder();
   if (order.length > state.limit) { state.limit += 260; renderGraph(); return; }
   if (!state.client) { $('graphHint').textContent = '已显示全部模拟历史'; return; }
-  const missing = [...new Set(order.flatMap(sha => state.nodes.get(sha).parents).filter(sha => !state.nodes.has(sha)))].slice(0, 8);
-  if (!missing.length) { $('graphHint').textContent = '当前可达历史已载入，无更多父提交'; return; }
+  if (navigator.onLine === false) { status('离线 · 恢复网络后可补取历史', 'warn'); return; }
   const id = state.session;
   clearTimeout(state.timer);
   state.busy = true;
+  state.manualAfter = Date.now() + MANUAL_COOLDOWN;
   status('正在展开更早历史', 'syncing');
   renderControls();
-  let delay = pollInterval();
+  let delay;
   try {
-    for (const sha of missing) await fetchHistory(sha, id, 100);
+    await state.coordinator.run(async ({ cached }) => {
+      assertSession(id);
+      if (cached) adoptSnapshot(cached);
+      const current = currentOrder();
+      const missing = current.length > state.limit ? [] : [...new Set(current.flatMap(sha => state.nodes.get(sha).parents).filter(sha => !state.nodes.has(sha)))].slice(0, 4);
+      for (const sha of missing) await fetchHistory(sha, id, 100);
+      assertSession(id);
+      state.limit += 260;
+      trimHistory();
+      return persistSnapshot(id);
+    }, { freshnessMs: 0, signal: state.controller.signal, waitForLock: true });
     assertSession(id);
-    state.limit += 260;
-    status(state.paused ? '监控已暂停' : '已连接 · 自动同步', state.paused ? 'warn' : 'live');
+    status(state.paused ? '监控已暂停' : '已连接 · 历史已更新', state.paused ? 'warn' : 'live');
     render();
   } catch (error) {
     if (id !== state.session || error.name === 'AbortError') return;
@@ -618,6 +768,15 @@ async function more() {
   } finally {
     if (id === state.session) { state.busy = false; renderControls(); schedule(delay); }
   }
+}
+
+async function clearHistoryCache() {
+  if (!state.cache || state.busy || state.authConnecting) return;
+  const id = state.session;
+  await state.cache.clear();
+  if (id !== state.session) return;
+  state.cacheNotice = '历史缓存已清除 · 当前视图保留 · 下次同步重新保存';
+  renderControls();
 }
 
 function togglePause() {
@@ -761,6 +920,7 @@ for (const [id, mode] of [['view3d', '3d'], ['view2d', '2d'], ['viewHistory', 'h
 };
 $('lock').onclick = () => reset();
 $('refresh').onclick = () => sync(state.session, true);
+if ($('clearCache')) $('clearCache').onclick = () => { void clearHistoryCache(); };
 $('inspectorToggle').onclick = () => setInspector(document.body.dataset.inspector !== 'true');
 $('demo').onclick = demo;
 $('branchSearch').oninput = renderGroups;
@@ -770,19 +930,33 @@ $('all').onclick = () => {
 };
 $('more').onclick = more;
 if ($('pause')) $('pause').onclick = togglePause;
-$('interval').onchange = () => { if (state.client && !state.busy) schedule(); };
+$('interval').onchange = () => {
+  state.idleRounds = 0;
+  renderControls();
+  if (state.client && !state.busy) schedule();
+};
 document.addEventListener('visibilitychange', () => {
   if (state.demo) { scheduleDemo(); return; }
   if (!state.client || state.paused || state.busy) return;
   if (!document.hidden && (!state.updated || Date.now() - state.updated.getTime() >= pollInterval())) sync();
   else schedule();
 });
+window.addEventListener('offline', () => {
+  clearTimeout(state.timer);
+  if (state.client) { status('离线 · 保留当前视图', 'warn'); renderControls(); }
+});
+window.addEventListener('online', () => {
+  if (state.client && !state.paused && !state.busy) void sync();
+});
 window.addEventListener('pagehide', () => {
   connectionsUI.lock();
   flowView.reset();
   state.controller?.abort();
+  state.coordinator?.close();
+  state.cache?.close();
   clearTimeout(state.timer);
   clearTimeout(state.demoTimer);
+  clearTimeout(state.controlTimer);
   state.token = '';
   state.client = null;
   state.session++;

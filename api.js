@@ -153,3 +153,28 @@ export async function listBranches(client, cache = new Map(), maxPages = 100) {
   }
   throw new GitHubError(`分支数量超出本次 ${maxPages * 100} 条读取上限`);
 }
+
+/** Bounded metadata backfill. An overlap stops paging, never invents ancestry. */
+export async function readCommitWindow(client, { sha, known = new Set(), incremental = false, depth = 35, maxRequests = 1 } = {}) {
+  if (!/^[a-f0-9]{40,64}$/i.test(sha || '')) throw new Error('无法识别的提交 SHA');
+  const perPage = incremental ? 20 : Math.max(1, Math.min(100, Number(depth) || 35));
+  const budget = Math.max(1, Math.min(3, Math.floor(Number(maxRequests) || 1)));
+  const commits = [], seen = new Set();
+  let requests = 0, reachedKnown = false, hasMore = false;
+  for (let page = 1; page <= budget; page++) {
+    let response;
+    try { response = await client.request(`/commits?sha=${encodeURIComponent(sha)}&per_page=${perPage}&page=${page}`); }
+    catch (error) { error.historyRequests = requests + 1; throw error; }
+    client.guard();
+    requests++;
+    if (!Array.isArray(response.data)) throw new GitHubError('无法识别的提交历史');
+    for (const commit of response.data) {
+      if (!/^[a-f0-9]{40,64}$/i.test(commit?.sha || '')) continue;
+      if (known.has(commit.sha)) reachedKnown = true;
+      if (!seen.has(commit.sha)) { seen.add(commit.sha); commits.push(commit); }
+    }
+    hasMore = /rel\s*=\s*"next"/.test(response.link || '');
+    if (!incremental || reachedKnown || !hasMore || response.data.length < perPage) break;
+  }
+  return { commits, requests, reachedKnown, incomplete: hasMore && !reachedKnown };
+}

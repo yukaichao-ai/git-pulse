@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {groupOf,validRepo,normalize,ancestry,topo,layout,encryptVault,decryptVault} from './core.js';import {webcrypto} from 'node:crypto';if(!globalThis.crypto)globalThis.crypto=webcrypto;
-import { createGitHubClient, listBranches, retryDelay, rateMetadata } from './api.js';
+import { createGitHubClient, listBranches, readCommitWindow, retryDelay, rateMetadata } from './api.js';
 test('repo validation and groups',()=>{assert.equal(validRepo('org/board'),'org/board');for(const x of ['https://github.com/a/b','../x','a/..','a/b?token=x','a/b.git'])assert.equal(validRepo(x),null);assert.equal(groupOf('dot/d55-cam'),'cam');assert.equal(groupOf('dot/emmc32-domestic'),'memory');assert.equal(groupOf('main'),'main')});
 test('actual merge topology, missing boundary and topological order',()=>{const d='2026-01-01T00:00:00Z',nodes=new Map([['M',{parents:['A','B'],date:d}],['A',{parents:['R'],date:d}],['B',{parents:['R'],date:d}],['R',{parents:['older'],date:d}]]),selected=ancestry(['M'],nodes),o=topo(nodes,selected),g=layout(nodes,o);assert.equal(o[0],'M');assert.equal(o.at(-1),'R');assert.equal(g.edges.length,5);assert.equal(g.edges.filter(x=>x.missing).length,1);assert.ok(g.lanes>=2);for(const e of g.edges.filter(x=>!x.missing))assert.ok(g.positions.get(e.from).row<g.positions.get(e.to).row)});
 test('REST commit normalization',()=>{assert.deepEqual(normalize({sha:'a',parents:[{sha:'b'}],commit:{message:'m',author:{name:'n',date:'d'}}}),{sha:'a',parents:['b'],message:'m',author:'n',date:'d'})});
@@ -57,6 +57,51 @@ test('a full 304 page still discovers newly appended branches', async () => {
   assert.equal((await listBranches(client, cache)).size, 100);
   grew = true;
   assert.equal((await listBranches(client, cache)).size, 101);
+});
+
+test('incremental history stops after an overlapping twenty-commit page', async () => {
+  const calls = [];
+  const client = createGitHubClient({ repo: 'fixture/observatory', fetchImpl: async url => {
+    calls.push(new URL(url));
+    return jsonResponse(Array.from({ length: 20 }, (_, i) => ({ sha: sha(100 - i) })), {
+      headers: { link: '<https://api.github.com/next>; rel="next"' },
+    });
+  } });
+  const result = await readCommitWindow(client, { sha: sha(100), known: new Set([sha(99)]), incremental: true, maxRequests: 3 });
+  assert.equal(result.requests, 1);
+  assert.equal(result.reachedKnown, true);
+  assert.equal(result.commits.length, 20);
+  assert.equal(calls[0].searchParams.get('per_page'), '20');
+});
+
+test('a burst with no cached anchor observes the explicit catch-up budget', async () => {
+  let requests = 0;
+  const client = createGitHubClient({ repo: 'fixture/observatory', fetchImpl: async url => {
+    requests++;
+    const page = Number(new URL(url).searchParams.get('page'));
+    return jsonResponse(Array.from({ length: 20 }, (_, i) => ({ sha: sha(200 - page * 20 - i) })), {
+      headers: { link: '<https://api.github.com/next>; rel="next"' },
+    });
+  } });
+  const result = await readCommitWindow(client, { sha: sha(200), known: new Set([sha(1)]), incremental: true, maxRequests: 2 });
+  assert.equal(requests, 2);
+  assert.equal(result.commits.length, 40);
+  assert.equal(result.reachedKnown, false);
+  assert.equal(result.incomplete, true);
+});
+
+test('a new branch stays a single bounded window rather than paging all history', async () => {
+  let requests = 0;
+  const client = createGitHubClient({ repo: 'fixture/observatory', fetchImpl: async url => {
+    requests++;
+    assert.equal(new URL(url).searchParams.get('per_page'), '35');
+    return jsonResponse(Array.from({ length: 35 }, (_, i) => ({ sha: sha(100 - i) })), {
+      headers: { link: '<https://api.github.com/next>; rel="next"' },
+    });
+  } });
+  const result = await readCommitWindow(client, { sha: sha(100), maxRequests: 3 });
+  assert.equal(requests, 1);
+  assert.equal(result.incomplete, true);
 });
 
 test('browser client sends only GET to GitHub and never places token in URL', async () => {

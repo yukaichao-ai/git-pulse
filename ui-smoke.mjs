@@ -10,7 +10,8 @@ assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(base).hostname),
   'UI tests must target a local test container');
 const out = 'artifacts';
 await mkdir(out, { recursive: true });
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true,
+  ...(process.env.PULSE_CHROMIUM_PATH ? { executablePath: process.env.PULSE_CHROMIUM_PATH } : {}) });
 const results = [];
 const screenshots = [];
 const errors = [];
@@ -69,9 +70,12 @@ function configureAttentionFixture(api) {
 }
 
 async function fixtureContext(options = {}) {
-  const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, ...options });
+  const { clock = false, ...contextOptions } = options;
+  const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, ...contextOptions });
   const api = { repositoryStatus: 200, branchesStatus: 200, beforeRepository: null, afterRepository: null,
-    branches: null, commits: null, requests: [], repositories: new Set([repo]) };
+    beforeBranches: null, afterBranches: null, offline: false, etags: true, revision: 0,
+    branches: null, commits: null, requests: [], repositories: new Set([repo]),
+    tokens: new Set([secret]), identities: new Map(), resources: new Map() };
   await context.route('**/*', async route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -93,43 +97,69 @@ async function fixtureContext(options = {}) {
     };
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers });
     assert.equal(request.method(), 'GET', 'monitor must be read only');
-    api.requests.push({ pathname: url.pathname, hasAuthorization: Boolean(request.headers().authorization) });
-    assert.equal(request.headers().authorization, `Bearer ${secret}`);
+    const authorization = request.headers().authorization || '';
+    const token = authorization.replace(/^Bearer /, '');
+    assert.ok(api.tokens.has(token), 'fixtures accept only their explicitly configured synthetic credential');
+    const record = { pathname: url.pathname, search: url.search, query: Object.fromEntries(url.searchParams),
+      hasAuthorization: Boolean(authorization), credential: token === secret ? 'primary' : token ? 'alternate' : 'anonymous',
+      ifNoneMatch: request.headers()['if-none-match'] || '', at: Date.now(), status: null };
+    api.requests.push(record);
     apiCount++;
+    if (api.offline) { record.status = 'offline'; return route.abort('internetdisconnected'); }
     const requestedRepo = url.pathname.split('/').slice(2, 4).join('/');
     if (!api.repositories.has(requestedRepo)) return route.fulfill({ status: 404, headers, body: '{"message":"Fixture not found"}' });
+    const identity = api.identities.get(token) || {};
     let data;
     let status = 200;
     if (url.pathname === `/repos/${requestedRepo}`) {
-      if (api.beforeRepository) await api.beforeRepository();
+      if (api.beforeRepository) await api.beforeRepository(record);
       status = api.repositoryStatus;
-      data = { full_name: requestedRepo, default_branch: 'main', private: true };
+      data = { full_name: requestedRepo, default_branch: 'main', private: Boolean(token) };
     } else if (url.pathname === `/repos/${requestedRepo}/branches`) {
+      if (api.beforeBranches) await api.beforeBranches(record);
       status = api.branchesStatus;
-      data = api.branches || [{ name: 'main', commit: { sha: sha(5) } },
+      data = identity.branches || api.branches || [{ name: 'main', commit: { sha: sha(5) } },
         { name: 'model-a/cam', commit: { sha: sha(4) } },
         { name: 'model-b/disp', commit: { sha: sha(3) } }];
     } else if (url.pathname === `/repos/${requestedRepo}/commits`) {
-      data = api.commits || commits;
+      data = identity.commits || api.commits || commits;
     } else if (url.pathname.startsWith(`/repos/${requestedRepo}/commits/`)) {
-      data = (api.commits || commits).find(n => url.pathname.endsWith(n.sha));
+      data = (identity.commits || api.commits || commits).find(n => url.pathname.endsWith(n.sha));
     }
     if (!data) return route.fulfill({ status: 404, headers, body: '{"message":"Fixture not found"}' });
+    let body = JSON.stringify(status === 200 ? data : { message: 'Not Found' });
+    if (status === 200 && api.etags) {
+      const key = `${record.credential}:${url.pathname}${url.search}`;
+      let resource = api.resources.get(key);
+      if (!resource || resource.body !== body) {
+        resource = { body, etag: `"synthetic-${++api.revision}"` };
+        api.resources.set(key, resource);
+      }
+      headers.etag = resource.etag;
+      if (record.ifNoneMatch === resource.etag) { status = 304; body = ''; }
+    }
+    record.status = status;
     try {
-      await route.fulfill({ status, headers, body: JSON.stringify(status === 200 ? data : { message: 'Not Found' }) });
+      await route.fulfill({ status, headers, body });
     } finally {
       if (url.pathname === `/repos/${requestedRepo}`) api.afterRepository?.();
+      if (url.pathname === `/repos/${requestedRepo}/branches`) api.afterBranches?.();
     }
   });
-  const page = await context.newPage();
-  page.on('pageerror', e => errors.push(e.message));
-  page.on('console', message => {
-    if (message.type() === 'error' && /Content Security Policy|Refused to (?:load|execute|apply)/i.test(message.text())) {
-      errors.push(message.text());
-    }
-  });
-  page.on('dialog', dialog => dialog.accept());
-  return { context, page, api };
+  const newPage = async () => {
+    const next = await context.newPage();
+    next.on('pageerror', e => errors.push(e.message));
+    next.on('console', message => {
+      if (message.type() === 'error' && /Content Security Policy|Refused to (?:load|execute|apply)/i.test(message.text())) {
+        errors.push(message.text());
+      }
+    });
+    next.on('dialog', dialog => dialog.accept());
+    return next;
+  };
+  const page = await newPage();
+  if (clock) await page.clock.install();
+  return { context, page, api, newPage };
 }
 async function check(name, action) {
   const started = Date.now();
@@ -222,13 +252,86 @@ async function savedAuth(page, repository = repo) {
   return (await savedCredentials(page)).find(item => item.id === profile.credentialId)?.auth;
 }
 
-async function newCredential(page, { encrypted = true, save = true, passwordValue = password } = {}) {
+async function newCredential(page, { encrypted = true, save = true, passwordValue = password, tokenValue = secret } = {}) {
   await page.locator('#credentialSelect').selectOption('');
-  await page.locator('#token').fill(secret);
+  await page.locator('#token').fill(tokenValue);
   await page.locator('#remember').check();
   await page.locator('#encryptSaved').setChecked(encrypted);
   if (encrypted && save) await page.locator('#password').fill(passwordValue);
   if (!save) await page.locator('#remember').uncheck();
+}
+
+async function connectFixture(page, { repository = repo, tokenValue = secret, save = true, count = 5 } = {}) {
+  await page.locator('#settings').click();
+  await page.locator('#repo').fill(repository);
+  await newCredential(page, { encrypted: false, save, tokenValue });
+  await page.locator('#authForm button[type=submit]').click();
+  await page.locator('#authDialog').waitFor({ state: 'hidden' });
+  if (count !== null) await page.waitForFunction(expected => document.getElementById('commits').textContent === String(expected), count);
+}
+
+async function reopenFixture(page, repository = repo, count = 5) {
+  await page.getByRole('button', { name: `打开仓库 ${repository}`, exact: true }).click();
+  await page.locator('#authDialog').waitFor({ state: 'hidden' });
+  await page.waitForFunction(expected => document.getElementById('commits').textContent === String(expected), count);
+}
+
+async function cachedSnapshot(page, tokenValue = secret, repository = repo) {
+  return page.evaluate(async ({ repository, tokenValue }) => {
+    const { openRepositoryCache } = await import('./cache.js');
+    const cache = await openRepositoryCache({ repo: repository, token: tokenValue });
+    try { return await cache.load(); } finally { cache.close(); }
+  }, { repository, tokenValue });
+}
+
+async function waitForCachedSnapshot(page, { tokenValue = secret, repository = repo, count = 5 } = {}) {
+  await page.waitForFunction(async ({ repository, tokenValue, count }) => {
+    const { openRepositoryCache } = await import('./cache.js');
+    const cache = await openRepositoryCache({ repo: repository, token: tokenValue });
+    try { return (await cache.load())?.nodes.length === count; } finally { cache.close(); }
+  }, { repository, tokenValue, count });
+}
+
+async function rawRepositoryStorage(page) {
+  return page.evaluate(async () => {
+    const databases = await indexedDB.databases();
+    const records = [];
+    let cryptoKeys = 0;
+    const inspect = value => {
+      if (value instanceof CryptoKey) { cryptoKeys++; return; }
+      if (value && typeof value === 'object') for (const child of Object.values(value)) inspect(child);
+    };
+    for (const entry of databases) {
+      if (!entry.name) continue;
+      const database = await new Promise((resolve, reject) => {
+        const request = indexedDB.open(entry.name);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        for (const name of database.objectStoreNames) {
+          const rows = await new Promise((resolve, reject) => {
+            const request = database.transaction(name).objectStore(name).getAll();
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          inspect(rows);
+          records.push({ database: entry.name, store: name, rows });
+        }
+      } finally { database.close(); }
+    }
+    return { encoded: JSON.stringify(records), cryptoKeys };
+  });
+}
+
+const branchRequests = api => api.requests.filter(request => /\/branches$/.test(request.pathname));
+const historyRequests = api => api.requests.filter(request => /\/commits(?:\/|$)/.test(request.pathname));
+
+async function refreshAfterCooldown(page) {
+  // Existing scene tests use wall time; their deliberate manual refresh must
+  // occur after the shared three-second cooldown introduced by sync economy.
+  await page.waitForTimeout(3100);
+  await page.locator('#refresh').click();
 }
 
 async function selectSavedCredential(page, repository = repo) {
@@ -641,7 +744,7 @@ try {
       await setFlowCompression(flow.page, true);
       flow.api.commits.unshift(node(8, [7, 6], 'Merge newly received synthetic ledger update'));
       flow.api.branches[0].commit.sha = sha(8);
-      await flow.page.locator('#refresh').click();
+      await refreshAfterCooldown(flow.page);
       await flow.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
       assert.ok(await flow.page.locator('#flowViewport .is-merge-arrival').count() > 0,
         'only a newly received multi-parent commit should trigger a merge highlight');
@@ -734,7 +837,7 @@ try {
 
       focused.api.commits.unshift(node(8, [5, 7], 'Merge the active synthetic payments branch'));
       focused.api.branches[0].commit.sha = sha(8);
-      await focused.page.locator('#refresh').click();
+      await refreshAfterCooldown(focused.page);
       await focused.page.waitForFunction(() => document.getElementById('commits').textContent === '8');
       await focused.page.waitForFunction(() => document.querySelector('.flow-focus-status')?.dataset.reason === 'integrating');
       assert.equal(await host.locator(`.flow-node.is-merge-arrival[data-sha="${sha(8)}"]`).count(), 1);
@@ -889,7 +992,7 @@ try {
 
       attention.api.commits.unshift(datedNode(9, [7], 'Synthetic newly observed head with an older commit timestamp', 60));
       attention.api.branches.find(branch => branch.name === names.snoozed).commit.sha = sha(9);
-      await attention.page.locator('#refresh').click();
+      await refreshAfterCooldown(attention.page);
       await attention.page.waitForFunction(() => document.getElementById('commits').textContent === '9');
       assert.equal(await row(names.snoozed).getAttribute('data-status'), 'active');
       assert.equal(await shown(9).count(), 1,
@@ -1286,6 +1389,294 @@ try {
     } finally {
       await shared.context.close();
     }
+  });
+  await check('Persistent history reopens without commit requests and revalidates saved ETags with 304', async () => {
+    const cached = await fixtureContext({ clock: true });
+    try {
+      await cached.page.goto(base, { waitUntil: 'networkidle' });
+      await connectFixture(cached.page);
+      await waitForCachedSnapshot(cached.page);
+      assert.equal(historyRequests(cached.api).length, 1, 'one initial mainline response contains every fixture head');
+      assert.equal(branchRequests(cached.api).length, 1);
+      const snapshot = await cachedSnapshot(cached.page);
+      assert.equal(snapshot.nodes.length, 5);
+      assert.ok(snapshot.pages.some(([, value]) => value.etag && value.data.length === 3),
+        'persistent branch pages must retain their bodies and validators together');
+      const stored = await rawRepositoryStorage(cached.page);
+      assert.equal(stored.cryptoKeys, 0, 'derived CryptoKeys must remain in the live session');
+      assert.equal(stored.encoded.includes(secret), false, 'IndexedDB must not contain the synthetic Token');
+      assert.equal(stored.encoded.includes(commits[0].commit.message), false, 'Token-backed repository details must be encrypted at rest');
+      assert.equal(stored.encoded.includes(commits[1].commit.message), false);
+
+      const beforeHistory = historyRequests(cached.api).length;
+      const beforeBranches = branchRequests(cached.api).length;
+      await cached.page.reload({ waitUntil: 'networkidle' });
+      assert.equal(await cached.page.locator('#commits').textContent(), '—', 'reload must leave private history locked');
+      await reopenFixture(cached.page);
+      await cached.page.waitForFunction(() => !document.getElementById('connection').classList.contains('syncing'));
+      assert.equal(historyRequests(cached.api).length, beforeHistory, 'reopening the same repository must not download known history');
+      assert.equal(branchRequests(cached.api).length, beforeBranches, 'a fresh snapshot should skip an immediate duplicate branch check');
+      assert.equal(cached.api.requests.filter(request => request.pathname === `/repos/${repo}`).length, 2,
+        'each new connection still validates repository access once');
+      assert.equal(await cached.page.locator('#flowViewport .is-arrival').count(), 0,
+        'restored history must not be presented as a new arrival');
+
+      const revalidated = cached.page.waitForResponse(response =>
+        new URL(response.url()).pathname === `/repos/${repo}/branches` && response.status() === 304);
+      await cached.page.clock.fastForward(16000);
+      await revalidated;
+      await cached.page.waitForFunction(() => !document.getElementById('connection').classList.contains('syncing'));
+      const conditional = branchRequests(cached.api).at(-1);
+      assert.ok(conditional.ifNoneMatch, 'the validator must survive a full page reload');
+      assert.equal(conditional.status, 304);
+      assert.equal(branchRequests(cached.api).length, beforeBranches + 1);
+      assert.equal(historyRequests(cached.api).length, beforeHistory, 'unchanged branch data must not refetch commits');
+      assert.equal(await cached.page.locator('#commits').textContent(), '5');
+      await capture(cached.page, 'cache-sync-policy.png', 'Synthetic repository restored from encrypted local history, with the current sync policy and clear-cache control visible');
+    } finally { await cached.context.close(); }
+  });
+  await check('Two tabs share a single branch refresh and receive the same new snapshot without broadcasting repository data', async () => {
+    const shared = await fixtureContext({ clock: true });
+    let release;
+    try {
+      await shared.context.addInitScript(() => {
+        const NativeBroadcastChannel = window.BroadcastChannel;
+        window.__fixtureBroadcasts = [];
+        window.BroadcastChannel = class extends NativeBroadcastChannel {
+          postMessage(value) {
+            window.__fixtureBroadcasts.push(structuredClone(value));
+            return super.postMessage(value);
+          }
+        };
+      });
+      await shared.page.goto(base, { waitUntil: 'networkidle' });
+      await connectFixture(shared.page);
+      await waitForCachedSnapshot(shared.page);
+      const second = await shared.newPage();
+      await second.goto(base, { waitUntil: 'networkidle' });
+      await reopenFixture(second);
+      await second.waitForFunction(() => !document.getElementById('connection').classList.contains('syncing'));
+      assert.equal(shared.api.requests.filter(request => request.pathname === `/repos/${repo}`).length, 2);
+      assert.equal(branchRequests(shared.api).length, 1, 'the second tab may verify access but must reuse fresh branch data');
+      assert.equal(historyRequests(shared.api).length, 1, 'both tabs must share the initial history response');
+      await shared.page.clock.fastForward(3500);
+
+      shared.api.branches = [{ name: 'main', commit: { sha: sha(6) } },
+        { name: 'model-a/cam', commit: { sha: sha(4) } }, { name: 'model-b/disp', commit: { sha: sha(3) } }];
+      shared.api.commits = [node(6, [5], 'Synthetic shared refresh head'), ...commits];
+      let started;
+      const entered = new Promise(resolve => { started = resolve; });
+      const gate = new Promise(resolve => { release = resolve; });
+      shared.api.beforeBranches = async () => { started(); await gate; };
+      const beforeBranches = branchRequests(shared.api).length;
+      const beforeHistory = historyRequests(shared.api).length;
+      await Promise.all([shared.page.locator('#refresh').click(), second.locator('#refresh').click()]);
+      let timer;
+      try {
+        await Promise.race([entered, new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('The shared refresh did not issue its branch request')), 10000);
+        })]);
+      } finally { clearTimeout(timer); }
+      release();
+      await Promise.all([shared.page, second].map(active =>
+        active.waitForFunction(() => document.getElementById('commits').textContent === '6')));
+      await waitForCachedSnapshot(shared.page, { count: 6 });
+      assert.equal(branchRequests(shared.api).length - beforeBranches, 1, 'simultaneous manual refreshes must send only one branch request');
+      assert.equal(historyRequests(shared.api).length - beforeHistory, 1, 'the follower must hydrate the shared result without a second history request');
+
+      const beforeCooldown = shared.api.requests.length;
+      await Promise.all([shared.page, second].map(active => active.evaluate(() => document.getElementById('refresh').click())));
+      await shared.page.waitForTimeout(100);
+      assert.equal(shared.api.requests.length, beforeCooldown, 'another immediate manual refresh must respect the shared cooldown');
+      const messages = (await Promise.all([shared.page, second].map(active => active.evaluate(() => window.__fixtureBroadcasts)))).flat();
+      assert.ok(messages.length > 0, 'successful shared updates should notify the other tab');
+      for (const message of messages) {
+        assert.ok(Object.keys(message).every(key => ['namespace', 'revision', 'checkedAt'].includes(key)),
+          'cross-tab messages may contain only opaque cache coordination metadata');
+        const encoded = JSON.stringify(message);
+        for (const privateValue of [secret, repo, commits[0].commit.message, sha(6)]) assert.equal(encoded.includes(privateValue), false);
+      }
+    } finally { release?.(); await shared.context.close(); }
+  });
+  await check('Repository snapshots stay isolated by Token and anonymous identity, and delayed cache decryption cannot undo a lock', async () => {
+    const isolated = await fixtureContext({ clock: true });
+    const alternateToken = 'synthetic-alternate-browser-token-for-local-test-only';
+    isolated.api.tokens.add(alternateToken);
+    isolated.api.tokens.add('');
+    isolated.api.identities.set(alternateToken, {
+      branches: [{ name: 'main', commit: { sha: sha(9) } }],
+      commits: [node(9, [8], 'Synthetic alternate-identity head'), node(8, [], 'Synthetic alternate-identity root')],
+    });
+    isolated.api.identities.set('', {
+      branches: [{ name: 'main', commit: { sha: sha(7) } }],
+      commits: [node(7, [], 'Synthetic public-only history')],
+    });
+    try {
+      await isolated.page.goto(base, { waitUntil: 'networkidle' });
+      await connectFixture(isolated.page);
+      await waitForCachedSnapshot(isolated.page);
+      assert.equal(await cachedSnapshot(isolated.page, alternateToken), null);
+      assert.equal(await cachedSnapshot(isolated.page, ''), null);
+
+      await connectFixture(isolated.page, { tokenValue: alternateToken, save: false, count: 2 });
+      await waitForCachedSnapshot(isolated.page, { tokenValue: alternateToken, count: 2 });
+      assert.equal((await cachedSnapshot(isolated.page)).nodes.length, 5, 'switching credentials must leave the first identity in its own namespace');
+      assert.equal(await isolated.page.getByText(commits[0].commit.message, { exact: false }).count(), 0);
+      assert.equal(historyRequests(isolated.api).filter(request => request.credential === 'alternate').length, 1,
+        'a different Token must fetch its own authorized history instead of adopting the earlier private snapshot');
+
+      await connectFixture(isolated.page, { tokenValue: '', save: false, count: 1 });
+      await waitForCachedSnapshot(isolated.page, { tokenValue: '', count: 1 });
+      assert.equal(historyRequests(isolated.api).filter(request => request.credential === 'anonymous').length, 1);
+      assert.equal((await cachedSnapshot(isolated.page, alternateToken)).nodes.length, 2);
+      assert.equal((await cachedSnapshot(isolated.page, '')).private, false);
+
+      await isolated.page.locator('#lock').click();
+      await isolated.page.evaluate(() => {
+        const decrypt = crypto.subtle.decrypt.bind(crypto.subtle);
+        let release;
+        const gate = new Promise(resolve => { release = resolve; });
+        window.__releaseFixtureDecrypt = release;
+        window.__fixtureDecryptBlocked = false;
+        window.__fixtureDecryptFinished = false;
+        crypto.subtle.decrypt = async (...args) => {
+          window.__fixtureDecryptBlocked = true;
+          await gate;
+          try { return await decrypt(...args); }
+          finally { window.__fixtureDecryptFinished = true; }
+        };
+      });
+      await isolated.page.getByRole('button', { name: `打开仓库 ${repo}`, exact: true }).click();
+      await isolated.page.waitForFunction(() => window.__fixtureDecryptBlocked);
+      await isolated.page.locator('#lock').click();
+      const beforeRelease = isolated.api.requests.length;
+      await isolated.page.evaluate(() => window.__releaseFixtureDecrypt());
+      await isolated.page.waitForFunction(() => window.__fixtureDecryptFinished);
+      await isolated.page.waitForTimeout(100);
+      assert.equal(await isolated.page.locator('#commits').textContent(), '—');
+      assert.equal(await isolated.page.locator('#flowViewport .flow-node').count(), 0);
+      assert.equal(await isolated.page.locator('.commitrow').count(), 0);
+      assert.equal(await isolated.page.locator('#token').inputValue(), '');
+      assert.equal(await isolated.page.locator('#password').inputValue(), '');
+      assert.equal(isolated.api.requests.length, beforeRelease, 'a cache read released after lock must not restart network work');
+    } finally {
+      await isolated.page.evaluate(() => window.__releaseFixtureDecrypt?.()).catch(() => {});
+      await isolated.context.close();
+    }
+  });
+  await check('An updated known head uses a twenty-commit window and animates only the new ref head', async () => {
+    const incremental = await fixtureContext({ clock: true });
+    try {
+      await incremental.page.goto(base, { waitUntil: 'networkidle' });
+      await incremental.page.evaluate(() => {
+        window.__fixtureArrivals = [];
+        document.addEventListener('gitpulse:render', event => window.__fixtureArrivals.push(...event.detail.newCommits));
+      });
+      await connectFixture(incremental.page);
+      await waitForCachedSnapshot(incremental.page);
+      assert.deepEqual(await incremental.page.evaluate(() => window.__fixtureArrivals), []);
+      await incremental.page.locator('#pause').click();
+      await incremental.page.clock.fastForward(3500);
+      incremental.api.branches = [{ name: 'main', commit: { sha: sha(6) } },
+        { name: 'model-a/cam', commit: { sha: sha(4) } }, { name: 'model-b/disp', commit: { sha: sha(3) } }];
+      incremental.api.commits = [node(6, [5], 'Synthetic bounded incremental head'), ...commits];
+      const before = historyRequests(incremental.api).length;
+      await incremental.page.locator('#refresh').click();
+      await incremental.page.waitForFunction(() => document.getElementById('commits').textContent === '6');
+      await waitForCachedSnapshot(incremental.page, { count: 6 });
+      const requests = historyRequests(incremental.api).slice(before);
+      assert.equal(requests.length, 1, 'finding the previous head in the first page must stop the incremental read');
+      assert.equal(requests[0].query.sha, sha(6));
+      assert.equal(requests[0].query.per_page, '20');
+      assert.deepEqual(await incremental.page.evaluate(() => [...new Set(window.__fixtureArrivals)]), [sha(6)],
+        'older commits in the API response are historical context, not new arrivals');
+    } finally { await incremental.context.close(); }
+  });
+  await check('A cached head with missing parents keeps an expandable history boundary and backfills without arrival animation', async () => {
+    const boundary = await fixtureContext({ clock: true });
+    try {
+      await boundary.page.goto(base, { waitUntil: 'networkidle' });
+      await connectFixture(boundary.page);
+      await waitForCachedSnapshot(boundary.page);
+      await boundary.page.locator('#pause').click();
+      await boundary.page.evaluate(async ({ repository, tokenValue }) => {
+        const { openRepositoryCache } = await import('./cache.js');
+        const cache = await openRepositoryCache({ repo: repository, token: tokenValue });
+        try {
+          const snapshot = await cache.load();
+          const heads = new Set(snapshot.refs.map(([, sha]) => sha));
+          await cache.save({ ...snapshot, nodes: snapshot.nodes.filter(node => heads.has(node.sha)),
+            historyTrimmed: true, updatedAt: Date.now() + 1 });
+        } finally { cache.close(); }
+      }, { repository: repo, tokenValue: secret });
+      await boundary.page.locator('#lock').click();
+      const before = historyRequests(boundary.api).length;
+      await reopenFixture(boundary.page, repo, 3);
+      assert.equal(historyRequests(boundary.api).length, before, 'cached heads must reopen without silently redownloading the full graph');
+      await showHistory(boundary.page);
+      assert.match(await boundary.page.locator('#graphHint').textContent(), /边界/);
+      await boundary.page.evaluate(() => {
+        window.__fixtureArrivals = [];
+        document.addEventListener('gitpulse:render', event => window.__fixtureArrivals.push(...event.detail.newCommits));
+      });
+      await boundary.page.locator('#more').click();
+      await boundary.page.waitForFunction(() => document.getElementById('commits').textContent === '5');
+      await waitForCachedSnapshot(boundary.page);
+      const requests = historyRequests(boundary.api).slice(before);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].query.sha, sha(2));
+      assert.equal(requests[0].query.per_page, '100');
+      assert.deepEqual(await boundary.page.evaluate(() => window.__fixtureArrivals), []);
+    } finally { await boundary.context.close(); }
+  });
+  await check('An established connection retains its graph while offline, stops polling, and catches up once online', async () => {
+    const offline = await fixtureContext({ clock: true });
+    try {
+      await offline.page.goto(base, { waitUntil: 'networkidle' });
+      await connectFixture(offline.page);
+      await waitForCachedSnapshot(offline.page);
+      const before = offline.api.requests.length;
+      await offline.context.setOffline(true);
+      await offline.page.waitForFunction(() => navigator.onLine === false);
+      await offline.page.clock.fastForward(301000);
+      assert.equal(offline.api.requests.length, before, 'offline time must not spend requests on doomed polls');
+      assert.equal(await offline.page.locator('#commits').textContent(), '5');
+      assert.ok(await offline.page.locator('#flowViewport .flow-node').count() > 0);
+      assert.match(await offline.page.locator('#connection').textContent(), /离线|断网|网络/);
+      offline.api.branches = [{ name: 'main', commit: { sha: sha(6) } },
+        { name: 'model-a/cam', commit: { sha: sha(4) } }, { name: 'model-b/disp', commit: { sha: sha(3) } }];
+      offline.api.commits = [node(6, [5], 'Synthetic first head after reconnecting'), ...commits];
+      await offline.context.setOffline(false);
+      await offline.page.waitForFunction(() => document.getElementById('commits').textContent === '6');
+      assert.equal(branchRequests(offline.api).length, 2, 'coming online should check branches once');
+      assert.equal(historyRequests(offline.api).length, 2);
+    } finally { await offline.context.close(); }
+  });
+  await check('Clearing persistent history leaves the current graph, repository cards and saved credentials intact', async () => {
+    const clearing = await fixtureContext({ clock: true });
+    try {
+      await clearing.page.goto(base, { waitUntil: 'networkidle' });
+      await connectFixture(clearing.page);
+      await waitForCachedSnapshot(clearing.page);
+      await clearing.page.locator('#pause').click();
+      const profiles = await savedProfiles(clearing.page);
+      const credentials = await savedCredentials(clearing.page);
+      const before = clearing.api.requests.length;
+      await clearing.page.locator('#clearCache').click();
+      await clearing.page.waitForFunction(async ({ repository, tokenValue }) => {
+        const { openRepositoryCache } = await import('./cache.js');
+        const cache = await openRepositoryCache({ repo: repository, token: tokenValue });
+        try { return await cache.load() === null; } finally { cache.close(); }
+      }, { repository: repo, tokenValue: secret });
+      assert.equal(await clearing.page.locator('#commits').textContent(), '5', 'clearing disk cache must leave the current in-memory view available');
+      assert.deepEqual(await savedProfiles(clearing.page), profiles);
+      assert.deepEqual(await savedCredentials(clearing.page), credentials);
+      assert.equal(clearing.api.requests.length, before, 'the clear action itself must not fetch history again');
+      const feedback = await clearing.page.locator('#syncPolicy').textContent();
+      assert.match(feedback, /清除|清空/);
+      assert.match(feedback, /内存|当前画面|当前视图/);
+      assert.match(feedback, /下次|下一轮|下轮/);
+    } finally { await clearing.context.close(); }
   });
   await check('Mobile and reduced-motion layouts remain usable', async () => {
     const small = await fixtureContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });

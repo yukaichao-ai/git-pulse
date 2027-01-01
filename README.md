@@ -49,53 +49,56 @@ CAM、DISP、ETH 等不再是全局固定栏目。硬件项目、网站项目或
 
 ## 界面预览
 
-以下截图保留 **v0.2 的提交历史视图和认证界面**，均使用**合成演示数据或空白初始状态**，不包含真实私有工程数据。新版立体、平面和自动收拢视图可在[动态演示](https://pulse.xn--w9q392c0zw.cn/?demo=1)中体验。
+以下为 **v0.3 的浏览器截图**，全部使用合成演示数据或空白输入，不包含真实私有工程数据或凭据。也可以直接打开[动态演示](https://pulse.xn--w9q392c0zw.cn/?demo=1)拖动视角、切换视图和展开历史。
 
-### 桌面监控台
+### 立体汇合与自动收拢
 
-左侧选择工作流，中间展开提交图谱，右侧查看节点和变化事件。提交点与合并点来自演示数据中的真实父子关系，演示模式在界面中明确标注。
+主线按真实父子关系贯穿图谱，不同词语分组使用不同颜色。连续的普通历史收拢为带数字的段；分叉、合并、当前分支头和未载入边界会保留，点击数字可展开原始提交。
 
-![Git Pulse 桌面监控台，展示合成数据的分支工作流与提交图谱](docs/screenshots/desktop-demo.png)
+![Git Pulse 立体汇合视图，展示按词语归组的合成分支、主线与折叠历史](docs/screenshots/flow-3d-demo.png)
 
-### 合并节点详情
+### 平面汇合
 
-选择一个合并节点，查看它的 SHA、父提交和引用分支，沿着图中的连线追踪各方向在哪里汇合。
+使用同一份 Git 拓扑切换到平面布局，适合逐条比较路径；无需重新连接或重新下载仓库。
 
-![Git Pulse 合并节点详情，展示合成提交的父节点关系](docs/screenshots/merge-detail.png)
+![Git Pulse 平面汇合视图，展示相同的合成提交关系](docs/screenshots/flow-flat-demo.png)
+
+### 一个 Token，多张仓库卡
+
+凭据独立保存，仓库卡引用所选凭据。截图中的两个仓库使用同一份合成测试凭据，卡片会显示保护方式、关联数量以及当前连接状态。实际 Token 不显示在卡片中。
+
+![Git Pulse 首页仓库卡，同一份合成凭据关联两个仓库](docs/screenshots/repository-cards.png)
 
 <details>
-<summary>查看已上线网页的浏览器实拍</summary>
+<summary>查看逐条提交与合并详情</summary>
 
-`live-desktop.jpg` 是线上 HTTPS 网页的浏览器实拍，画面仍处于合成数据演示模式，不是实际私有仓库记录。
+左侧选择词语分组，中间查看逐条提交，右侧核对 SHA、父提交和引用分支。图片中的数据为合成示例。
 
-<img src="docs/screenshots/live-desktop.jpg" alt="已上线的 Git Pulse 网页浏览器实拍，处于模拟演示模式" width="1100">
+![Git Pulse 提交明细中的合成分支历史](docs/screenshots/desktop-demo.png)
+
+![Git Pulse 合成合并节点及父提交详情](docs/screenshots/merge-detail.png)
 
 </details>
 
 <details>
-<summary>查看首页与连接引导</summary>
+<summary>查看首页与连接设置</summary>
 
-未连接仓库时，可以直接体验动态演示，也可以建立当前浏览器独立的 GitHub 只读连接。
+首页可以添加仓库、导入配置或体验演示。添加仓库时选择已有 Token 或新建凭据，并选择是否加密保存；以下输入框均为空白。
 
-<img src="docs/screenshots/initial-screen.png" alt="Git Pulse 空白首页与连接仓库、动态演示入口" width="1100">
+<img src="docs/screenshots/initial-screen.png" alt="Git Pulse 首页和添加仓库入口" width="1100">
 
-</details>
-
-<details>
-<summary>查看浏览器本地凭据设置</summary>
-
-截图中的仓库、Token 和解锁口令输入框均为空白，没有展示任何凭据。是否保存加密凭据，由当前浏览器中的用户自行选择。
-
-<img src="docs/screenshots/vault-settings.png" alt="Git Pulse 凭据设置对话框，所有凭据输入框为空白" width="640">
+<img src="docs/screenshots/vault-settings.png" alt="Git Pulse 浏览器本地凭据设置，敏感输入均为空白" width="820">
 
 </details>
 
 <details>
 <summary>查看手机布局</summary>
 
-小屏幕使用纵向布局，保留工作流、提交图谱和节点详情。以下仍为合成演示数据。
+小屏幕使用纵向布局，仍可切换三种视图、展开收拢历史和查看节点详情。截图启用了减少动态效果偏好。
 
-<img src="docs/screenshots/mobile-demo.png" alt="Git Pulse 手机布局中的合成数据演示" width="360">
+<img src="docs/screenshots/mobile-flow-demo.png" alt="Git Pulse 手机立体汇合视图，使用合成演示数据" width="360">
+
+<img src="docs/screenshots/mobile-demo.png" alt="Git Pulse 手机提交明细，使用合成演示数据" width="360">
 
 </details>
 

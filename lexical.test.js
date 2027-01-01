@@ -229,7 +229,7 @@ test('demo-style shared namespaces do not merge the four development directions'
   }
   refs.set('main', main);
   refs.set('demo/storage', add('MEM · 存储接口独立评审分支', [main]));
-  const result = clusterBranches({ refs, nodes, main: 'main' });
+  let result = clusterBranches({ refs, nodes, main: 'main' });
   const directions = topics.map(topic => group(result, `demo/r1-${topic}`));
   assert.equal(new Set(directions.map(item => item.id)).size, 4);
   assert.equal(new Set(directions.map(item => item.color)).size, 4);
@@ -241,6 +241,28 @@ test('demo-style shared namespaces do not merge the four development directions'
   assert.equal(result.groups.some(item => item.keywords.includes('demo')), false);
   assert.equal(result.byBranch.get('main'), 'main');
   assert.equal(directions.some(item => item.id === result.byBranch.get('demo/storage')), false);
+  const liveMessages = ['CAM · 更新差分布线检查点', 'DISP · 完成显示接口局部逃线', 'ETH · 更新网络接口时序约束', 'POWER · 优化电源去耦布局'];
+  for (const [index, topic] of topics.entries()) {
+    refs.set(`demo/live-${topic}`, add(liveMessages[index], [main]));
+    result = clusterBranches({ refs, nodes, main: 'main', previous: result });
+  }
+  for (const [index, topic] of topics.entries()) {
+    assert.equal(result.byBranch.get(`demo/live-${topic}`), directions[index].id);
+    assert.equal(group(result, `demo/live-${topic}`).branches.length, 6);
+  }
+  assert.equal(result.groups.some(item => item.keywords.includes('live')), false);
+  main = add('合并四路评审通过的工程变更', [main, ...topics.map(topic => refs.get(`demo/live-${topic}`))]);
+  refs.set('main', main);
+  result = clusterBranches({ refs, nodes, main: 'main', previous: result });
+  for (const [index, topic] of topics.entries()) {
+    const afterMerge = group(result, `demo/live-${topic}`);
+    assert.equal(afterMerge.id, directions[index].id);
+    assert.equal(afterMerge.color, directions[index].color);
+    assert.equal(afterMerge.label, directions[index].label);
+    assert.equal(afterMerge.branches.length, 6);
+  }
+  assert.equal(result.byBranch.get('main'), 'main');
+  assert.equal(result.byBranch.size, refs.size);
 });
 
 test('arbitrary shared project names are suppressed without a topic dictionary', () => {
@@ -248,10 +270,12 @@ test('arbitrary shared project names are suppressed without a topic dictionary',
   for (let round = 1; round <= 3; round++) {
     for (const topic of ['billing', 'search', 'storage']) items.push([`harbor/r${round}-${topic}`, `harbor ${topic} component revision ${round}`]);
   }
+  for (const topic of ['billing', 'search', 'storage']) items.push([`harbor/canary-${topic}`, `harbor ${topic} component preview`]);
   const result = clusterBranches(fixture(items));
   assert.equal(result.stats.inferredGroups, 3);
-  for (const topic of ['billing', 'search', 'storage']) assert.equal(group(result, `harbor/r1-${topic}`).branches.length, 3);
+  for (const topic of ['billing', 'search', 'storage']) assert.equal(group(result, `harbor/r1-${topic}`).branches.length, 4);
   assert.equal(result.groups.some(item => item.keywords.includes('harbor')), false);
+  assert.equal(result.groups.some(item => item.keywords.includes('canary')), false);
 });
 
 test('a single shared direction survives when no recurring subtopic distinguishes it', () => {

@@ -111,13 +111,33 @@ function sampleSubjects(sha, nodes, mainHistory, heads) {
 }
 
 function suppressSharedNamespace(documents) {
-  const frequency = new Map();
-  for (const doc of documents) for (const word of doc.nameWeights.keys()) frequency.set(word, (frequency.get(word) || 0) + 1);
+  const occurrences = new Map();
+  for (const doc of documents) for (const word of doc.nameWeights.keys()) {
+    if (!occurrences.has(word)) occurrences.set(word, []);
+    occurrences.get(word).push(doc);
+  }
   // A repository-wide prefix cannot distinguish recurring subtopics. Keep
   // common words when there is no recurring alternative: they may describe
   // the repository's sole direction, rather than a redundant namespace.
-  if (![...frequency.values()].some(count => count > 1 && count < documents.length)) return;
-  const shared = [...frequency].filter(([, count]) => count === documents.length).map(([word]) => word);
+  if (![...occurrences.values()].some(members => members.length > 1 && members.length < documents.length)) return;
+  const universal = new Set([...occurrences].filter(([, members]) => members.length === documents.length).map(([word]) => word));
+  const shared = new Set(universal);
+  // A recurring leading modifier can span established topics (for example,
+  // a preview iteration of several modules). Its co-occurring topic must be
+  // more widely supported in every member, and must vary across members.
+  for (const [word, members] of occurrences) {
+    if (universal.has(word) || members.length < 2) continue;
+    const topics = new Set();
+    const modifier = members.every(doc => {
+      const words = [...doc.nameWeights.keys()].filter(term => !universal.has(term));
+      if (words[0] !== word) return false;
+      const topic = words.find(term => occurrences.get(term).length > members.length);
+      if (!topic) return false;
+      topics.add(topic);
+      return true;
+    });
+    if (modifier && topics.size > 1) shared.add(word);
+  }
   for (const doc of documents) {
     for (const word of shared) { doc.nameWeights.delete(word); doc.subjectWeights.delete(word); }
     const first = doc.nameWeights.keys().next().value;

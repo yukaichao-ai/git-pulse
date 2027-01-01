@@ -560,7 +560,12 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
     const width = Math.max(280, stage.clientWidth || 700);
     const height = Math.max(260, stage.clientHeight || 430);
     scene.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    const raw = [...world.positions.values()].map(rawPoint);
+    const cameraPoints = [...world.positions.values()];
+    for (const { edge } of edgePaths) if (edge.missing || edge.windowed || edge.focusHidden || !world.positions.has(edge.to)) {
+      const origin = world.positions.get(edge.from);
+      if (origin) cameraPoints.push({ ...origin, x: origin.x - 95 });
+    }
+    const raw = cameraPoints.map(rawPoint);
     const xs = raw.map(point => point.x), ys = raw.map(point => point.y);
     const minX = Math.min(-140, ...xs), maxX = Math.max(140, ...xs);
     const minY = Math.min(-80, ...ys), maxY = Math.max(80, ...ys);
@@ -606,7 +611,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
         if (edge.focusHidden) {
           boundsLayer.append(svg(document, 'path', { class: 'flow-history-cut',
             d: `M ${parent.x - 5} ${parent.y - 5} l 4 10 M ${parent.x + 1} ${parent.y - 5} l 4 10` }));
-          if (!focusLabels.has(edge.from)) {
+          if (!focusLabels.size && world.spine.has(edge.from)) {
             const caption = svg(document, 'text', { x: parent.x, y: parent.y + 19, 'text-anchor': 'middle', class: 'flow-history-label' });
             caption.textContent = '更早的历史'; boundsLayer.append(caption); focusLabels.add(edge.from);
           }
@@ -710,6 +715,7 @@ export function createFlowView(host, { onSelect = () => {}, onStateChange = () =
     const labelled = new Set([graph.mainHead, selected, ...currentArrivals]);
     for (const sha of [...visibleHeads].sort((a, b) => dateOf(graph.nodes.get(b)) - dateOf(graph.nodes.get(a))).slice(0, 10)) labelled.add(sha);
     for (const edge of graph.edges) {
+      if (graph.integratingHeads.size && edge.focusHidden && !world.spine.has(edge.from)) continue;
       const parentGroup = edge.path.map(sha => world.assignment.get(sha)).find(group => group && group !== 'main');
       const color = parentGroup && parentGroup !== 'main' ? safeColor(world.groups.get(parentGroup)?.color) : FALLBACK_COLOR;
       const mainEdge = edge.path.every(sha => world.spine.has(sha)) && edge.path.slice(0, -1).every((sha, index) => parentsOf(graph.nodes.get(sha))[0] === edge.path[index + 1]);
